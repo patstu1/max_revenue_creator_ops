@@ -16,6 +16,17 @@ from app.services import revenue_loop_attribution_service, revenue_webhooks
 logger = structlog.get_logger()
 
 
+def _should_low_cvr_kill(clicks: int, conversions: int, profit_cents: int) -> bool:
+    if not settings.REVENUE_LOOP_LOW_CVR_KILLSWITCH_ENABLED:
+        return False
+    if clicks < int(settings.REVENUE_LOOP_LOW_CVR_MIN_CLICKS):
+        return False
+    cvr = (float(conversions) / float(clicks)) if clicks > 0 else 0.0
+    if cvr > float(settings.REVENUE_LOOP_LOW_CVR_MAX_CVR):
+        return False
+    return profit_cents <= 0
+
+
 def _effective_winner_thresholds(session: Session) -> tuple[int, int, int]:
     min_profit = int(settings.REVENUE_LOOP_WINNER_MIN_PROFIT_CENTS)
     min_clicks = int(settings.REVENUE_LOOP_WINNER_MIN_CLICKS)
@@ -50,18 +61,28 @@ def evaluate_content(session: Session, content_id: uuid.UUID) -> ContentDecision
 
     profit = int(item.revenue_cents) - int(item.cost_cents)
     min_profit, min_clicks, min_conversions = _effective_winner_thresholds(session)
+    clicks = int(item.attributed_clicks or 0)
+    conversions = int(item.attributed_conversions or 0)
+    cvr = (conversions / clicks) if clicks > 0 else 0.0
 
-    if profit >= min_profit:
+    if _should_low_cvr_kill(clicks, conversions, profit):
+        dtype = "loser"
+        reason = (
+            f"low_cvr_killswitch: cvr={cvr:.6f} <= {float(settings.REVENUE_LOOP_LOW_CVR_MAX_CVR):.6f} "
+            f"with clicks={clicks} >= {int(settings.REVENUE_LOOP_LOW_CVR_MIN_CLICKS)} and "
+            f"non-positive profit={profit}"
+        )
+    elif profit >= min_profit:
         dtype = "winner"
         reason = (
             f"profit {profit} cents >= {min_profit} "
             f"(revenue_cents={item.revenue_cents} cost_cents={item.cost_cents})"
         )
-    elif item.attributed_clicks >= min_clicks and item.attributed_conversions >= min_conversions:
+    elif clicks >= min_clicks and conversions >= min_conversions:
         dtype = "winner"
         reason = (
-            f"attribution thresholds: clicks {item.attributed_clicks} >= {min_clicks} and "
-            f"conversions {item.attributed_conversions} >= {min_conversions} "
+            f"attribution thresholds: clicks {clicks} >= {min_clicks} and "
+            f"conversions {conversions} >= {min_conversions} "
             f"(profit {profit} cents)"
         )
     else:
@@ -69,7 +90,7 @@ def evaluate_content(session: Session, content_id: uuid.UUID) -> ContentDecision
         reason = (
             f"did not meet profit (>={min_profit} cents) or click/conversion "
             f"(clicks>={min_clicks}, conversions>={min_conversions}); "
-            f"profit={profit} clicks={item.attributed_clicks} conversions={item.attributed_conversions}"
+            f"profit={profit} clicks={clicks} conversions={conversions} cvr={cvr:.6f}"
         )
 
     dec = ContentDecision(
