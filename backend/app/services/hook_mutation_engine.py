@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.content_package import ContentPackage
 from app.models.enums import HookMutationStatus
 from app.models.hook_mutation import HookMutation
-from app.services.provider_registry import get_provider_config
+from app.services.provider_registry import get_provider_config_typed
 
 logger = structlog.get_logger()
 
@@ -79,9 +79,9 @@ async def generate_hook_mutations(
 
     prompt = prompt_template.format(count=mutation_count, hook=source_hook)
 
-    openai_config = await get_provider_config(session, "openai")
-    api_key = openai_config.get("openai.api_key", {}).get("value")
-    model = openai_config.get("openai.model", {}).get("value", "gpt-4o")
+    openai_config = await get_provider_config_typed(session, "openai")
+    api_key = openai_config.get("api_key")
+    model = openai_config.get("model") or "gpt-4o"
 
     if not api_key:
         raise ValueError("OpenAI API key not configured in provider settings")

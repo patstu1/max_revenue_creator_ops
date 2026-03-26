@@ -11,7 +11,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.product_engine import Product, ProductVersion
-from app.services.provider_registry import get_provider_config
+from app.services.provider_registry import get_provider_config_typed
 
 logger = structlog.get_logger()
 
@@ -67,14 +67,14 @@ async def generate_product_content(
     product: Product,
     brief: str | None = None,
 ) -> tuple[ProductVersion, dict]:
-    cfg = await get_provider_config(session, "openai")
-    api_key = cfg.get("openai.api_key", {}).get("value")
+    cfg = await get_provider_config_typed(session, "openai")
+    api_key = cfg.get("api_key")
     if not api_key:
         raise ValueError("OpenAI API key not configured (provider.openai.api_key)")
 
-    model = cfg.get("openai.model", {}).get("value", "gpt-4o")
-    temperature = float(cfg.get("openai.temperature", {}).get("value", 0.7))
-    max_tokens = int(cfg.get("openai.max_tokens", {}).get("value", 4096))
+    model = cfg.get("model") or "gpt-4o"
+    temperature = float(cfg.get("temperature") or 0.7)
+    max_tokens = int(cfg.get("max_tokens") or 4096)
 
     prompt = (
         f"Build a sellable digital product spec for type={product.product_type}.\n"

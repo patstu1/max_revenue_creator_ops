@@ -7,12 +7,14 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.config import settings
+from app.database import AsyncSessionLocal
 from app.limiter import limiter
 import app.metrics_business  # noqa: F401 — register business Prometheus counters
 from app.middleware.request_logging import RequestLoggingMiddleware
 from app.routes import api_router
 from app.routes.health import router as health_router
 from app.services.alerting_service import notify_incident
+from app.services.provider_registry import validate_provider_requirements
 
 structlog.configure(
     processors=[
@@ -47,6 +49,33 @@ app.add_middleware(RequestLoggingMiddleware)
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.on_event("startup")
+async def startup_provider_config_validation() -> None:
+    """
+    Validate critical provider config and publish safety at startup.
+    Production must never boot with simulation-only publishing.
+    """
+    logger = structlog.get_logger()
+    if settings.is_production:
+        if not settings.REVENUE_LOOP_PUBLISHING_REQUIRE_REAL:
+            raise RuntimeError("Production requires REVENUE_LOOP_PUBLISHING_REQUIRE_REAL=true")
+        if not (settings.REVENUE_LOOP_PUBLISHER_WEBHOOK_URL or "").strip():
+            raise RuntimeError("Production requires REVENUE_LOOP_PUBLISHER_WEBHOOK_URL")
+        if (settings.REVENUE_LOOP_PUBLISHER_PROVIDER or "").strip().lower() == "stub":
+            raise RuntimeError("Production cannot use REVENUE_LOOP_PUBLISHER_PROVIDER=stub")
+        if settings.ALLOW_SIMULATION_PUBLISH:
+            raise RuntimeError("Production requires ALLOW_SIMULATION_PUBLISH=false")
+
+    providers_to_validate = ["openai"]
+    async with AsyncSessionLocal() as session:
+        errors = await validate_provider_requirements(session, providers_to_validate)
+    if errors:
+        detail = "; ".join(errors)
+        if settings.is_production:
+            raise RuntimeError(f"Missing required provider config: {detail}")
+        logger.warning("startup_provider_config_incomplete", errors=errors)
 
 
 @app.exception_handler(Exception)
