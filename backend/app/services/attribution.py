@@ -42,6 +42,10 @@ async def maybe_shorten_link_with_bitly(session: AsyncSession, url: str) -> str 
 
 
 async def create_conversion_event(session: AsyncSession, payload: dict) -> ConversionEvent:
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        raise RuntimeError(
+            "Legacy attribution writes are disabled. Use canonical automation/webhook ingestion endpoints."
+        )
     link = (
         await session.execute(
             select(AffiliateLink).where(AffiliateLink.id == payload["affiliate_link_id"])
@@ -107,6 +111,10 @@ async def create_conversion_event(session: AsyncSession, payload: dict) -> Conve
 
 
 async def create_revenue_event(session: AsyncSession, payload: dict) -> RevenueEvent:
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        raise RuntimeError(
+            "Legacy attribution writes are disabled. Use canonical automation/webhook ingestion endpoints."
+        )
     conversion = None
     if payload.get("conversion_event_id"):
         conversion = (

@@ -33,6 +33,12 @@ def _legacy_postback_canonical_payload(*, network: str, affiliate_link: Affiliat
     }
 
 
+def _postback_canonical_event_type(base: str) -> str:
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        return base
+    return f"legacy_{base}"
+
+
 async def _verify_and_record_receipt(
     session: AsyncSession,
     request: Request,
@@ -124,24 +130,25 @@ async def clickbank_postback(
     if affiliate_link:
         offer_id = affiliate_link.offer_id
 
-    # Record conversion
-    conversion = ConversionEvent(
-        id=uuid.uuid4(),
-        affiliate_link_id=affiliate_link.id if affiliate_link else None,
-        offer_id=offer_id,
-        external_conversion_id=cbreceipt,
-        revenue_amount=cbamount or 0,
-        currency="USD",
-        status="confirmed",
-        recorded_at=datetime.now(timezone.utc),
-    )
-    session.add(conversion)
+    conversion = None
+    if not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        conversion = ConversionEvent(
+            id=uuid.uuid4(),
+            affiliate_link_id=affiliate_link.id if affiliate_link else None,
+            offer_id=offer_id,
+            external_conversion_id=cbreceipt,
+            revenue_amount=cbamount or 0,
+            currency="USD",
+            status="confirmed",
+            recorded_at=datetime.now(timezone.utc),
+        )
+        session.add(conversion)
 
     # Record revenue event
-    if cbamount and cbamount > 0:
+    if cbamount and cbamount > 0 and not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
         revenue = RevenueEvent(
             id=uuid.uuid4(),
-            conversion_id=conversion.id,
+            conversion_id=conversion.id if conversion else None,
             affiliate_link_id=affiliate_link.id if affiliate_link else None,
             offer_id=offer_id,
             account_id=affiliate_link.account_id if affiliate_link else None,
@@ -155,7 +162,7 @@ async def clickbank_postback(
             session.add(
                 CanonicalAttributionEvent(
                     id=uuid.uuid4(),
-                    event_type="legacy_revenue_recorded",
+                    event_type=_postback_canonical_event_type("revenue_recorded"),
                     source_system="postback_clickbank",
                     source_event_id=str(cbreceipt),
                     idempotency_key=f"postback_clickbank:revenue:{revenue.id}",
@@ -174,10 +181,29 @@ async def clickbank_postback(
         session.add(
             CanonicalAttributionEvent(
                 id=uuid.uuid4(),
-                event_type="legacy_conversion_recorded",
+                event_type=_postback_canonical_event_type("conversion_recorded"),
                 source_system="postback_clickbank",
                 source_event_id=str(cbreceipt),
-                idempotency_key=f"postback_clickbank:conversion:{conversion.id}",
+                idempotency_key=f"postback_clickbank:conversion:{conversion.id if conversion else cbreceipt}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network="clickbank",
+                    affiliate_link=affiliate_link,
+                    amount=float(cbamount or 0),
+                    currency="USD",
+                    source_event_id=cbreceipt,
+                ),
+            )
+        )
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES and (cbamount and cbamount > 0):
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="revenue_recorded",
+                source_system="postback_clickbank",
+                source_event_id=str(cbreceipt),
+                idempotency_key=f"postback_clickbank:canonical_revenue:{cbreceipt}",
                 offer_id=offer_id,
                 channel_account_id=affiliate_link.account_id if affiliate_link else None,
                 payload=_legacy_postback_canonical_payload(
@@ -232,24 +258,26 @@ async def generic_postback(
         offer_id = affiliate_link.offer_id
 
     # Record conversion
-    conversion = ConversionEvent(
-        id=uuid.uuid4(),
-        affiliate_link_id=affiliate_link.id if affiliate_link else None,
-        offer_id=offer_id,
-        external_conversion_id=conversion_id,
-        revenue_amount=amount or payout or 0,
-        currency=currency,
-        status=status,
-        recorded_at=datetime.now(timezone.utc),
-    )
-    session.add(conversion)
+    conversion = None
+    if not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        conversion = ConversionEvent(
+            id=uuid.uuid4(),
+            affiliate_link_id=affiliate_link.id if affiliate_link else None,
+            offer_id=offer_id,
+            external_conversion_id=conversion_id,
+            revenue_amount=amount or payout or 0,
+            currency=currency,
+            status=status,
+            recorded_at=datetime.now(timezone.utc),
+        )
+        session.add(conversion)
 
     # Record revenue
     revenue_amount = amount or payout or 0
-    if revenue_amount > 0:
+    if revenue_amount > 0 and not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
         revenue = RevenueEvent(
             id=uuid.uuid4(),
-            conversion_id=conversion.id,
+            conversion_id=conversion.id if conversion else None,
             affiliate_link_id=affiliate_link.id if affiliate_link else None,
             offer_id=offer_id,
             account_id=affiliate_link.account_id if affiliate_link else None,
@@ -263,7 +291,7 @@ async def generic_postback(
             session.add(
                 CanonicalAttributionEvent(
                     id=uuid.uuid4(),
-                    event_type="legacy_revenue_recorded",
+                    event_type=_postback_canonical_event_type("revenue_recorded"),
                     source_system="postback_generic",
                     source_event_id=str(ev_id),
                     idempotency_key=f"postback_generic:revenue:{revenue.id}",
@@ -282,10 +310,29 @@ async def generic_postback(
         session.add(
             CanonicalAttributionEvent(
                 id=uuid.uuid4(),
-                event_type="legacy_conversion_recorded",
+                event_type=_postback_canonical_event_type("conversion_recorded"),
                 source_system="postback_generic",
                 source_event_id=str(ev_id),
-                idempotency_key=f"postback_generic:conversion:{conversion.id}",
+                idempotency_key=f"postback_generic:conversion:{conversion.id if conversion else ev_id}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network="generic",
+                    affiliate_link=affiliate_link,
+                    amount=float(revenue_amount),
+                    currency=currency,
+                    source_event_id=ev_id,
+                ),
+            )
+        )
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES and revenue_amount > 0:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="revenue_recorded",
+                source_system="postback_generic",
+                source_event_id=str(ev_id),
+                idempotency_key=f"postback_generic:canonical_revenue:{ev_id}",
                 offer_id=offer_id,
                 channel_account_id=affiliate_link.account_id if affiliate_link else None,
                 payload=_legacy_postback_canonical_payload(
@@ -352,22 +399,24 @@ async def postback_post_handler(
     offer_id = affiliate_link.offer_id if affiliate_link else None
 
     # Record
-    conv = ConversionEvent(
-        id=uuid.uuid4(),
-        affiliate_link_id=affiliate_link.id if affiliate_link else None,
-        offer_id=offer_id,
-        external_conversion_id=str(conversion_id) if conversion_id else None,
-        revenue_amount=amount,
-        currency=currency,
-        status="confirmed",
-        recorded_at=datetime.now(timezone.utc),
-    )
-    session.add(conv)
+    conv = None
+    if not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
+        conv = ConversionEvent(
+            id=uuid.uuid4(),
+            affiliate_link_id=affiliate_link.id if affiliate_link else None,
+            offer_id=offer_id,
+            external_conversion_id=str(conversion_id) if conversion_id else None,
+            revenue_amount=amount,
+            currency=currency,
+            status="confirmed",
+            recorded_at=datetime.now(timezone.utc),
+        )
+        session.add(conv)
 
-    if amount > 0:
+    if amount > 0 and not settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES:
         rev = RevenueEvent(
             id=uuid.uuid4(),
-            conversion_id=conv.id,
+            conversion_id=conv.id if conv else None,
             affiliate_link_id=affiliate_link.id if affiliate_link else None,
             offer_id=offer_id,
             account_id=affiliate_link.account_id if affiliate_link else None,
@@ -381,7 +430,7 @@ async def postback_post_handler(
             session.add(
                 CanonicalAttributionEvent(
                     id=uuid.uuid4(),
-                    event_type="legacy_revenue_recorded",
+                    event_type=_postback_canonical_event_type("revenue_recorded"),
                     source_system=f"postback_{network}",
                     source_event_id=str(conversion_id or click_id),
                     idempotency_key=f"postback_{network}:revenue:{rev.id}",
@@ -400,10 +449,29 @@ async def postback_post_handler(
         session.add(
             CanonicalAttributionEvent(
                 id=uuid.uuid4(),
-                event_type="legacy_conversion_recorded",
+                event_type=_postback_canonical_event_type("conversion_recorded"),
                 source_system=f"postback_{network}",
                 source_event_id=str(conversion_id or click_id),
-                idempotency_key=f"postback_{network}:conversion:{conv.id}",
+                idempotency_key=f"postback_{network}:conversion:{conv.id if conv else (conversion_id or click_id)}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network=network,
+                    affiliate_link=affiliate_link,
+                    amount=float(amount),
+                    currency=currency,
+                    source_event_id=str(conversion_id or click_id),
+                ),
+            )
+        )
+    if settings.CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES and amount > 0:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="revenue_recorded",
+                source_system=f"postback_{network}",
+                source_event_id=str(conversion_id or click_id),
+                idempotency_key=f"postback_{network}:canonical_revenue:{conversion_id or click_id}",
                 offer_id=offer_id,
                 channel_account_id=affiliate_link.account_id if affiliate_link else None,
                 payload=_legacy_postback_canonical_payload(
