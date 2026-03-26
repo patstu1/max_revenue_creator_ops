@@ -1,0 +1,54 @@
+# Environment
+.env
+!.env.example
+.env.bak*
+.env.tmp.*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+
+# Node
+node_modules/
+.next/
+out/
+.turbo/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Docker
+docker-compose.override.yml
+backend/.requirements-build.stamp
+frontend/.npm-build.stamp
+
+# Logs
+*.log
+logs/
+
+# Media output
+media_output/
+rendered_assets/
+backend/generated-media/
+
+# Celery local schedule (binary)
+backend/celerybeat-schedule
+
+# Coverage
+htmlcov/
+.coverage
+coverage/

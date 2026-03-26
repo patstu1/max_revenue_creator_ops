@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "events": [
+    {
+      "name": "creator_ops.stripe.webhook_envelope",
+      "version": 1,
+      "description": "Normalized Stripe webhook event after signature verification (subset we rely on).",
+      "schema_file": "stripe_webhook_envelope.json"
+    },
+    {
+      "name": "creator_ops.approval_request.create_payload",
+      "version": 1,
+      "description": "Body for POST /api/approval-requests (canonical JSON shape).",
+      "schema_file": "approval_request_create.json"
+    }
+  ]
+}
