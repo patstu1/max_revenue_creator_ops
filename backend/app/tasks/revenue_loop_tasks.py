@@ -14,6 +14,7 @@ from app.services import (
     decision_service,
     posting_service,
     revenue_intelligence_service,
+    revenue_uplift_service,
     seasoning_scale_service,
 )
 
@@ -89,8 +90,9 @@ def update_metrics_task(self):
             result = analytics_service.update_metrics_for_all_posted(session)
             viral = seasoning_scale_service.detect_viral_and_enqueue_scale_clones(session)
             health = seasoning_scale_service.sync_account_health_from_revenue_loop(session)
+            uplift = revenue_uplift_service.apply_offer_angle_scores(session)
             session.commit()
-        merged = {**result, **viral, **health}
+        merged = {**result, **viral, **health, **uplift}
         logger.info("revenue_loop_task_metrics_done", **merged)
         return {"ok": True, **merged}
     except Exception as exc:

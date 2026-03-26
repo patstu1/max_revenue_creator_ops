@@ -78,7 +78,9 @@ def _draft_priority_score(session: Session, item: ContentItem, account: Account)
     health = float(getattr(account, "health_score", 50.0) or 50.0)
     health_bonus = max(-0.25, min(0.25, (health - 50.0) / 200.0))
     clone_bonus = 0.15 if (item.machine_meta or {}).get("clone_of") else 0.0
-    return base + health_bonus + clone_bonus
+    offer_angle_score = float((item.machine_meta or {}).get("offer_angle_score", 0.0) or 0.0)
+    angle_bonus = max(-0.3, min(0.3, offer_angle_score * 0.3))
+    return base + health_bonus + clone_bonus + angle_bonus
 
 
 def select_drafts_to_post(session: Session, *, limit: int = 20) -> list[ContentItem]:
