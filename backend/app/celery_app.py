@@ -1,13 +1,48 @@
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import task_failure
+import json
+
+import structlog
 
 from app.config import settings
+
+logger = structlog.get_logger()
 
 celery_app = Celery(
     "creator_ops",
     broker=settings.celery_broker_url,
     backend=settings.celery_result_backend,
 )
+
+TASK_ROUTES = {
+    # Generation / asset prep
+    "revenue_loop.generate_and_store_content": {"queue": settings.CELERY_QUEUE_GENERATION},
+    "revenue_loop.seed_seasoning_drafts": {"queue": settings.CELERY_QUEUE_GENERATION},
+    "revenue_loop.enqueue_avatar_renders": {"queue": settings.CELERY_QUEUE_GENERATION},
+    "revenue_loop.sync_avatar_outputs": {"queue": settings.CELERY_QUEUE_GENERATION},
+    "media.*": {"queue": settings.CELERY_QUEUE_GENERATION},
+    # Publishing / distribution execution
+    "revenue_loop.post_scheduled_content": {"queue": settings.CELERY_QUEUE_PUBLISHING},
+    "distribution.*": {"queue": settings.CELERY_QUEUE_PUBLISHING},
+    "owned_distribution.*": {"queue": settings.CELERY_QUEUE_PUBLISHING},
+    # Critical financial and revenue intelligence loops
+    "revenue.dashboard_rollup": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    "revenue.orchestrator_cycle": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    "revenue.check_affiliate_fatigue": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    "revenue.offer_rotation_cycle": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    "revenue.evaluate_split_tests": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    "revenue.auto_promote_winners": {"queue": settings.CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS},
+    # Intelligence / optimization
+    "trends.*": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "patterns.*": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "optimization.*": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "intelligent_ops.*": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "ops_advisor.*": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "tasks.run_watchlist_ingestion": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "tasks.update_hook_performance_scores": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+    "tasks.optimize_funnel_performance": {"queue": settings.CELERY_QUEUE_INTELLIGENCE},
+}
 
 celery_app.conf.update(
     task_serializer="json",
@@ -18,6 +53,8 @@ celery_app.conf.update(
     task_track_started=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    task_default_queue=settings.CELERY_DEFAULT_QUEUE,
+    task_routes=TASK_ROUTES,
     imports=(
         "app.tasks.trend_tasks",
         "app.tasks.pattern_tasks",
@@ -188,3 +225,27 @@ celery_app.conf.update(
 )
 
 celery_app.autodiscover_tasks(["app.tasks"])
+
+
+@task_failure.connect
+def _capture_task_failure_to_dlq(sender=None, task_id=None, exception=None, args=None, kwargs=None, einfo=None, **_):
+    if not settings.CELERY_DLQ_ENABLED:
+        return
+    payload = {
+        "task": getattr(sender, "name", "unknown"),
+        "task_id": task_id,
+        "exception": str(exception)[:1000] if exception else None,
+        "args": list(args or []),
+        "kwargs": kwargs or {},
+        "traceback": str(einfo)[:4000] if einfo else None,
+    }
+    try:
+        import redis
+
+        r = redis.Redis.from_url(settings.celery_broker_url)
+        r.lpush(settings.CELERY_DLQ_KEY, json.dumps(payload, default=str))
+        r.ltrim(settings.CELERY_DLQ_KEY, 0, max(0, int(settings.CELERY_DLQ_MAXLEN) - 1))
+    except Exception as exc:
+        logger.warning("celery_dlq_capture_failed", error=str(exc), task=payload["task"])
+        return
+    logger.error("celery_task_dead_lettered", **payload)

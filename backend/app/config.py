@@ -155,6 +155,16 @@ class Settings(BaseSettings):
     # JSON Schema registry: log mismatches for canonical events (e.g. Stripe envelope).
     EVENT_SCHEMA_VALIDATION_ENABLED: bool = False
 
+    # Celery queue segmentation / DLQ controls (Phase 4).
+    CELERY_DEFAULT_QUEUE: str = "general"
+    CELERY_QUEUE_GENERATION: str = "generation"
+    CELERY_QUEUE_PUBLISHING: str = "publishing"
+    CELERY_QUEUE_INTELLIGENCE: str = "intelligence"
+    CELERY_QUEUE_CRITICAL_FINANCIAL_EVENTS: str = "critical_financial_events"
+    CELERY_DLQ_ENABLED: bool = True
+    CELERY_DLQ_KEY: str = "celery:dlq"
+    CELERY_DLQ_MAXLEN: int = 2000
+
     @field_validator("APP_ENV", mode="before")
     @classmethod
     def _normalize_app_env(cls, v: Any) -> str:
