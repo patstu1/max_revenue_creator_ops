@@ -29,6 +29,8 @@ async def post_conversion_event(
         event = await create_conversion_event(session, body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     await write_audit_log(
         session=session,
         action="conversion_event_create",
@@ -53,6 +55,8 @@ async def post_revenue_event(
         event = await create_revenue_event(session, body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     await write_audit_log(
         session=session,
         action="revenue_event_create",
