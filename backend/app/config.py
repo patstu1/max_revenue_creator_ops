@@ -57,6 +57,7 @@ class Settings(BaseSettings):
         "CANONICAL_ATTRIBUTION_READS_ENABLED",
         "CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES",
         "REVENUE_LOOP_PUBLISH_RETRY_ENABLED",
+        "REVENUE_LOOP_LOW_CVR_KILLSWITCH_ENABLED",
         mode="before",
     )
     @classmethod
@@ -100,6 +101,9 @@ class Settings(BaseSettings):
     REVENUE_LOOP_SEASONING_DRAFT_BUFFER: int = 5
     REVENUE_LOOP_VIRAL_ATTRIBUTED_CLICKS: int = 50
     REVENUE_LOOP_VIRAL_SCALE_CLONES: int = 2
+    REVENUE_LOOP_LOW_CVR_KILLSWITCH_ENABLED: bool = True
+    REVENUE_LOOP_LOW_CVR_MIN_CLICKS: int = 40
+    REVENUE_LOOP_LOW_CVR_MAX_CVR: float = 0.003
     # Outbound automation: hand ads-ready rows to external media buyer / Meta/TikTok tools.
     REVENUE_LOOP_ADS_READY_WEBHOOK_URL: str = ""
     # Owned channels (Zapier, Make, internal worker): conversion / intent signals.

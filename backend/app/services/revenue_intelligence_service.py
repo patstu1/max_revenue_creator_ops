@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models.account import Account
 from app.models.content_package import ContentPackage
 from app.models.publish_job import PublishJob
@@ -62,6 +63,23 @@ def cockpit_summary(session: Session) -> dict:
         .all()
     )
 
+    low_cvr_threshold = float(settings.REVENUE_LOOP_LOW_CVR_MAX_CVR)
+    low_cvr_min_clicks = int(settings.REVENUE_LOOP_LOW_CVR_MIN_CLICKS)
+    low_cvr_candidates = (
+        session.execute(
+            select(ContentItem)
+            .where(
+                ContentItem.status == "posted",
+                ContentItem.attributed_clicks >= low_cvr_min_clicks,
+                ContentItem.revenue_cents <= ContentItem.cost_cents,
+            )
+            .order_by(ContentItem.attributed_clicks.desc())
+            .limit(10)
+        )
+        .scalars()
+        .all()
+    )
+
     return {
         "generated_at": now.isoformat(),
         "profit_summary_totals": totals,
@@ -92,6 +110,22 @@ def cockpit_summary(session: Session) -> dict:
                 "account_id": str(r.account_id) if r.account_id else None,
             }
             for r in underfed
+        ],
+        "low_cvr_candidates": [
+            {
+                "id": str(r.id),
+                "attributed_clicks": int(r.attributed_clicks),
+                "attributed_conversions": int(r.attributed_conversions),
+                "cvr": round(
+                    (float(r.attributed_conversions) / float(r.attributed_clicks))
+                    if int(r.attributed_clicks) > 0
+                    else 0.0,
+                    6,
+                ),
+                "low_cvr_threshold": low_cvr_threshold,
+                "profit_cents": int(r.revenue_cents) - int(r.cost_cents),
+            }
+            for r in low_cvr_candidates
         ],
     }
 
