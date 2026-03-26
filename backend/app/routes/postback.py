@@ -17,6 +17,7 @@ from app.models.affiliate_link import AffiliateLink
 from app.models.offer import Offer
 from app.models.canonical_attribution import CanonicalAttributionEvent, ExternalEventReceipt
 from app.config import settings
+from app.metrics_business import WEBHOOK_SECURITY_EVENTS
 from app.services import webhook_security_service
 
 router = APIRouter(prefix="/api/postback", tags=["Postback"])
@@ -52,10 +53,15 @@ async def _verify_and_record_receipt(
         tolerance_seconds=int(settings.WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS),
     )
     if settings.WEBHOOK_VERIFY_STRICT and not ok:
+        WEBHOOK_SECURITY_EVENTS.labels(source=source_system, result="rejected_signature").inc()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"webhook verification failed: {reason}",
         )
+    WEBHOOK_SECURITY_EVENTS.labels(
+        source=source_system,
+        result="accepted_signature" if ok else "accepted_without_signature",
+    ).inc()
     event_idempotency_key = webhook_security_service.build_event_idempotency_key(
         source_system=source_system,
         event_id=idempotency_hint or source_event_id,
@@ -67,6 +73,7 @@ async def _verify_and_record_receipt(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        WEBHOOK_SECURITY_EVENTS.labels(source=source_system, result="duplicate").inc()
         return event_idempotency_key, True
     receipt = ExternalEventReceipt(
         id=uuid.uuid4(),

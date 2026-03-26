@@ -12,6 +12,8 @@ def test_metrics_exposed(client):
     assert r.status_code == 200
     body = r.text
     assert "http_requests_total" in body or "process_cpu_seconds" in body
+    assert "creator_ops_publish_lifecycle_events_total" in body
+    assert "creator_ops_webhook_security_events_total" in body
 
 
 def test_correlation_id_header_echo(client):

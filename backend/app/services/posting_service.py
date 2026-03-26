@@ -10,6 +10,7 @@ import structlog
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.metrics_business import PUBLISH_LIFECYCLE_EVENTS
 from app.models.revenue_loop import ContentItem, RLContentPost
 from app.services import link_service, revenue_loop_attribution_service, seasoning_scale_service
 
@@ -112,6 +113,7 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
             }
             published_via = "webhook"
             item.status = "publish_pending"
+            PUBLISH_LIFECYCLE_EVENTS.labels(state="publish_pending", source="publisher_webhook").inc()
         except Exception as exc:
             logger.warning(
                 "revenue_loop_real_publish_failed",
@@ -131,6 +133,7 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
             meta["publish_state"] = "confirmed_via_fallback_simulation"
             meta["publisher_error"] = str(exc)[:300]
             item.status = "posted"
+            PUBLISH_LIFECYCLE_EVENTS.labels(state="confirmed", source="fallback_simulation").inc()
     else:
         if settings.REVENUE_LOOP_PUBLISHING_REQUIRE_REAL:
             raise RuntimeError(
@@ -145,6 +148,7 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
         meta["publisher_mode"] = "simulation"
         meta["publish_state"] = "confirmed_via_simulation"
         item.status = "posted"
+        PUBLISH_LIFECYCLE_EVENTS.labels(state="confirmed", source="simulation").inc()
 
     item.machine_meta = meta
     if item.status not in {"posted", "publish_pending"}:
@@ -201,9 +205,11 @@ def apply_publish_callback(
         meta["publish_state"] = "confirmed"
         if video_url:
             item.video_url = str(video_url)[:2000]
+        PUBLISH_LIFECYCLE_EVENTS.labels(state="confirmed", source="publisher_callback").inc()
     else:
         item.status = "publish_failed"
         meta["publish_state"] = "failed"
+        PUBLISH_LIFECYCLE_EVENTS.labels(state="failed", source="publisher_callback").inc()
 
     item.machine_meta = meta
     session.flush()

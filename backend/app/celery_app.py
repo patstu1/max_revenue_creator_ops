@@ -6,6 +6,7 @@ import json
 import structlog
 
 from app.config import settings
+from app.metrics_business import CELERY_TASK_DLQ_DEPTH, CELERY_TASK_DLQ_TOTAL
 
 logger = structlog.get_logger()
 
@@ -245,6 +246,9 @@ def _capture_task_failure_to_dlq(sender=None, task_id=None, exception=None, args
         r = redis.Redis.from_url(settings.celery_broker_url)
         r.lpush(settings.CELERY_DLQ_KEY, json.dumps(payload, default=str))
         r.ltrim(settings.CELERY_DLQ_KEY, 0, max(0, int(settings.CELERY_DLQ_MAXLEN) - 1))
+        depth = r.llen(settings.CELERY_DLQ_KEY)
+        CELERY_TASK_DLQ_DEPTH.set(int(depth))
+        CELERY_TASK_DLQ_TOTAL.labels(task=payload["task"]).inc()
     except Exception as exc:
         logger.warning("celery_dlq_capture_failed", error=str(exc), task=payload["task"])
         return
