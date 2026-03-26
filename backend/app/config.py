@@ -54,6 +54,9 @@ class Settings(BaseSettings):
         "REVENUE_LOOP_STAGE_AUTO_PROMOTE_ENABLED",
         "REVENUE_LOOP_SKIP_OPENAI_ON_GLOBAL_LOSS",
         "REVENUE_LOOP_PUBLISHING_REQUIRE_REAL",
+        "CANONICAL_ATTRIBUTION_READS_ENABLED",
+        "CANONICAL_ATTRIBUTION_DISABLE_LEGACY_WRITES",
+        "REVENUE_LOOP_PUBLISH_RETRY_ENABLED",
         mode="before",
     )
     @classmethod
@@ -119,6 +122,8 @@ class Settings(BaseSettings):
     REVENUE_LOOP_PUBLISHER_WEBHOOK_SECRET: str = ""
     REVENUE_LOOP_PUBLISHING_REQUIRE_REAL: bool = False
     REVENUE_LOOP_PUBLISHING_TIMEOUT_SEC: float = 20.0
+    REVENUE_LOOP_PUBLISH_RETRY_ENABLED: bool = True
+    REVENUE_LOOP_PUBLISH_RETRY_MAX_ATTEMPTS: int = 3
     # Publisher bridge provider selection: stub|buffer
     REVENUE_LOOP_PUBLISHER_PROVIDER: str = "stub"
     BUFFER_API_BASE_URL: str = "https://api.bufferapp.com/1"

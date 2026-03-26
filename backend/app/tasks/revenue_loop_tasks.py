@@ -68,14 +68,15 @@ def seed_seasoning_drafts_task(self):
 def post_scheduled_content_task(self):
     try:
         with SyncSessionLocal() as session:
+            retried = posting_service.fetch_publish_retry_candidates(session, limit=10)
             drafts = posting_service.fetch_next_drafts(session, limit=20)
             posted = []
             for item in drafts:
                 posting_service.post_content(session, item)
                 posted.append(str(item.id))
             session.commit()
-        logger.info("revenue_loop_task_post_done", posted=len(posted))
-        return {"ok": True, "posted": posted, "count": len(posted)}
+        logger.info("revenue_loop_task_post_done", posted=len(posted), retried=len(retried))
+        return {"ok": True, "posted": posted, "retried": len(retried), "count": len(posted)}
     except Exception as exc:
         logger.exception("revenue_loop_task_post_failed", error=str(exc))
         raise self.retry(exc=exc, countdown=120)

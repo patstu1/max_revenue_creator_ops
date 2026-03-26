@@ -67,6 +67,20 @@ def _draft_allowed_for_stage(item: ContentItem, account: Account) -> bool:
     return False
 
 
+def _draft_priority_score(session: Session, item: ContentItem, account: Account) -> float:
+    """
+    Prioritize drafts that are more likely to monetize:
+    - variant bandit score (historical creative signal)
+    - healthier accounts get slight boost (better delivery consistency)
+    - viral scale clones get bonus to accelerate proven angles
+    """
+    base = float(variant_bandit.thompson_sample_priority(session, item))
+    health = float(getattr(account, "health_score", 50.0) or 50.0)
+    health_bonus = max(-0.25, min(0.25, (health - 50.0) / 200.0))
+    clone_bonus = 0.15 if (item.machine_meta or {}).get("clone_of") else 0.0
+    return base + health_bonus + clone_bonus
+
+
 def select_drafts_to_post(session: Session, *, limit: int = 20) -> list[ContentItem]:
     """
     Pick drafts respecting per-account daily caps and WARMING=seasoning_safe only.
@@ -108,10 +122,7 @@ def select_drafts_to_post(session: Session, *, limit: int = 20) -> list[ContentI
             .all()
         )
         drafts_ok = [d for d in drafts if _draft_allowed_for_stage(d, acc)]
-        drafts_ok.sort(
-            key=lambda d: variant_bandit.thompson_sample_priority(session, d),
-            reverse=True,
-        )
+        drafts_ok.sort(key=lambda d: _draft_priority_score(session, d, acc), reverse=True)
         if drafts_ok:
             by_account[aid] = deque(drafts_ok)
 
