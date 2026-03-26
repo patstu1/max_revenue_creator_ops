@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
 from sqlalchemy import func, select
@@ -9,7 +10,7 @@ from app.models.account import Account
 from app.models.affiliate_link import AffiliateLink
 from app.models.canonical_attribution import CanonicalAttributionEvent
 from app.models.click_event import ClickEvent
-from app.models.content_package import ContentPackage
+from app.models.revenue_loop import ContentItem
 from app.models.conversion_event import ConversionEvent
 from app.models.offer import Offer
 from app.models.platform import Platform
@@ -180,7 +181,167 @@ def _safe_div(a: float, b: float) -> float:
     return a / b
 
 
+def _canonical_revenue_usd(payload: dict | None) -> float:
+    p = payload or {}
+    if "amount_cents" in p and p.get("amount_cents") is not None:
+        return float(int(p["amount_cents"])) / 100.0
+    amt = p.get("amount")
+    if amt is None:
+        return 0.0
+    try:
+        return float(Decimal(str(amt)))
+    except Exception:
+        return 0.0
+
+
+async def _attribution_dashboard_canonical(session: AsyncSession, start: datetime, end: datetime) -> dict:
+    rows = (
+        await session.execute(
+            select(CanonicalAttributionEvent).where(
+                CanonicalAttributionEvent.occurred_at >= start,
+                CanonicalAttributionEvent.occurred_at <= end,
+                CanonicalAttributionEvent.event_type.in_(
+                    (
+                        "redirect_clicked",
+                        "legacy_affiliate_click",
+                        "conversion_recorded",
+                        "legacy_conversion_recorded",
+                        "revenue_recorded",
+                        "legacy_revenue_recorded",
+                    )
+                ),
+            )
+        )
+    ).scalars().all()
+
+    clicks = 0
+    conversions = 0
+    revenue = 0.0
+    by_offer: dict[str, dict] = {}
+    by_account: dict[str, dict] = {}
+    by_platform: dict[str, dict] = {}
+    offer_ids: set[uuid.UUID] = set()
+    account_ids: set[uuid.UUID] = set()
+    content_ids: set[uuid.UUID] = set()
+
+    for ev in rows:
+        if ev.offer_id:
+            offer_ids.add(ev.offer_id)
+        if ev.channel_account_id:
+            account_ids.add(ev.channel_account_id)
+        if ev.content_id:
+            content_ids.add(ev.content_id)
+
+    offer_names = {}
+    if offer_ids:
+        offer_names = {
+            x.id: x.name
+            for x in (
+                await session.execute(select(Offer).where(Offer.id.in_(offer_ids)))
+            ).scalars()
+        }
+    account_names = {}
+    if account_ids:
+        account_names = {
+            x.id: x.username
+            for x in (
+                await session.execute(select(Account).where(Account.id.in_(account_ids)))
+            ).scalars()
+        }
+    content_platform = {}
+    if content_ids:
+        content_platform = {
+            x.id: x.platform
+            for x in (
+                await session.execute(select(ContentItem).where(ContentItem.id.in_(content_ids)))
+            ).scalars()
+        }
+
+    for ev in rows:
+        et = ev.event_type
+        if et in {"redirect_clicked", "legacy_affiliate_click"}:
+            clicks += 1
+        elif et in {"conversion_recorded", "legacy_conversion_recorded"}:
+            conversions += 1
+        elif et in {"revenue_recorded", "legacy_revenue_recorded"}:
+            revenue += _canonical_revenue_usd(ev.payload)
+        else:
+            continue
+
+        offer_key = str(ev.offer_id) if ev.offer_id else "unknown"
+        offer_label = offer_names.get(ev.offer_id, "unknown")
+        offer_cell = by_offer.setdefault(
+            offer_key, {"id": offer_key, "label": offer_label, "clicks": 0, "conversions": 0, "revenue": 0.0}
+        )
+        account_key = str(ev.channel_account_id) if ev.channel_account_id else "unknown"
+        account_label = account_names.get(ev.channel_account_id, "unknown")
+        account_cell = by_account.setdefault(
+            account_key,
+            {"id": account_key, "label": account_label, "clicks": 0, "conversions": 0, "revenue": 0.0},
+        )
+        platform_label = "unknown"
+        if ev.content_id:
+            platform_label = content_platform.get(ev.content_id, "unknown")
+        platform_cell = by_platform.setdefault(
+            platform_label,
+            {"id": platform_label, "label": platform_label, "clicks": 0, "conversions": 0, "revenue": 0.0},
+        )
+
+        if et in {"redirect_clicked", "legacy_affiliate_click"}:
+            offer_cell["clicks"] += 1
+            account_cell["clicks"] += 1
+            platform_cell["clicks"] += 1
+        elif et in {"conversion_recorded", "legacy_conversion_recorded"}:
+            offer_cell["conversions"] += 1
+            account_cell["conversions"] += 1
+            platform_cell["conversions"] += 1
+        else:
+            amt = _canonical_revenue_usd(ev.payload)
+            offer_cell["revenue"] += amt
+            account_cell["revenue"] += amt
+            platform_cell["revenue"] += amt
+
+    def _rows(d: dict[str, dict]) -> list[dict]:
+        out = []
+        for v in d.values():
+            c = int(v["clicks"])
+            conv = int(v["conversions"])
+            rev = float(v["revenue"])
+            out.append(
+                {
+                    "id": v["id"],
+                    "label": v["label"],
+                    "clicks": c,
+                    "conversions": conv,
+                    "revenue": rev,
+                    "epc": round(_safe_div(rev, c), 4),
+                    "ctr": 0.0,
+                    "cvr": round(_safe_div(conv, c), 6),
+                }
+            )
+        out.sort(key=lambda x: x["revenue"], reverse=True)
+        return out[:12]
+
+    kpis = {
+        "clicks": int(clicks),
+        "conversions": int(conversions),
+        "revenue": float(revenue),
+        "epc": round(_safe_div(float(revenue), int(clicks)), 4),
+        "ctr": 0.0,
+        "cvr": round(_safe_div(int(conversions), int(clicks)), 6),
+    }
+    return {
+        "kpis": kpis,
+        "by_offer": _rows(by_offer),
+        "by_account": _rows(by_account),
+        "by_platform": _rows(by_platform),
+    }
+
+
 async def attribution_dashboard(session: AsyncSession, start: datetime, end: datetime) -> dict:
+    if settings.CANONICAL_ATTRIBUTION_READS_ENABLED:
+        return await _attribution_dashboard_canonical(session, start, end)
+
     clicks = (
         await session.execute(
             select(func.count(ClickEvent.id)).where(ClickEvent.clicked_at >= start, ClickEvent.clicked_at <= end)
