@@ -14,6 +14,8 @@ from app.config import settings
 from app.database import SyncSessionLocal
 from app.deps import get_db
 from app.models.canonical_attribution import ExternalEventReceipt
+from app.metrics_business import WEBHOOK_SECURITY_EVENTS
+from app.services.alerting_service import notify_incident
 from app.services import posting_service, webhook_security_service
 from app.services.publisher_bridge_service import (
     PermanentPublishError,
@@ -44,10 +46,12 @@ def _require_publisher_secret(request: Request) -> None:
         return
     got = request.headers.get("x-automation-publisher-secret") or ""
     if got != expected:
+        WEBHOOK_SECURITY_EVENTS.labels(source="publisher_callback", result="rejected_secret").inc()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Automation-Publisher-Secret",
         )
+    WEBHOOK_SECURITY_EVENTS.labels(source="publisher_callback", result="accepted_secret").inc()
 
 
 @router.post("/execute")
@@ -122,6 +126,7 @@ async def post_publisher_callback(
             select(ExternalEventReceipt).where(ExternalEventReceipt.idempotency_key == idem).limit(1)
         )
         if existing is not None:
+            WEBHOOK_SECURITY_EVENTS.labels(source="publisher_callback", result="duplicate").inc()
             return {"ok": True, "duplicate": True}
 
         try:
@@ -150,5 +155,18 @@ async def post_publisher_callback(
             )
         )
         db.commit()
+    if body.state.strip().lower() == "failed":
+        if settings.ALERTING_ENABLED:
+            try:
+                await notify_incident(
+                    title="Publisher callback reported failed publish",
+                    detail=(body.error or "publish failed without provider error")[:8000],
+                    severity="warning",
+                    source="publisher-callback",
+                    dedup_key=f"publish_failed:{body.post_id}",
+                    extra={"post_id": body.post_id, "event_id": body.event_id, "state": body.state},
+                )
+            except Exception as exc:
+                logger.warning("publisher_callback_incident_notify_failed", error=str(exc))
     return {"ok": True, "duplicate": False, "content_id": str(item.id), "status": item.status}
 

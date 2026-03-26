@@ -1,6 +1,6 @@
-"""Prometheus business counters (import side-effect registers metrics)."""
+"""Prometheus business metrics (import side-effect registers metrics)."""
 
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 
 INCIDENT_ALERTS = Counter(
     "creator_ops_incident_alerts_total",
@@ -21,4 +21,27 @@ OPS_LLM_CACHE_HITS = Counter(
 OPS_LLM_CACHE_MISSES = Counter(
     "creator_ops_ops_advisor_llm_cache_misses_total",
     "AI Ops Advisor LLM cache misses (OpenAI called)",
+)
+
+PUBLISH_LIFECYCLE_EVENTS = Counter(
+    "creator_ops_publish_lifecycle_events_total",
+    "Publish lifecycle transitions and outcomes",
+    ["state", "source"],
+)
+
+WEBHOOK_SECURITY_EVENTS = Counter(
+    "creator_ops_webhook_security_events_total",
+    "Webhook verification outcomes by source",
+    ["source", "result"],
+)
+
+CELERY_TASK_DLQ_TOTAL = Counter(
+    "creator_ops_celery_task_dlq_total",
+    "Tasks captured into dead-letter queue",
+    ["task"],
+)
+
+CELERY_TASK_DLQ_DEPTH = Gauge(
+    "creator_ops_celery_task_dlq_depth",
+    "Approximate current Redis dead-letter queue depth",
 )
