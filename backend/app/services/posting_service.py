@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 import structlog
@@ -103,11 +104,14 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
             if ext_post_id:
                 meta["external_post_id"] = str(ext_post_id)
             meta["publisher_mode"] = "webhook"
+            meta["publish_state"] = "publish_pending"
+            meta["publish_attempted_at"] = datetime.now(timezone.utc).isoformat()
             meta["publisher_response"] = {
                 "published": bool(out.get("published", True)),
                 "has_external_url": bool(ext_url),
             }
             published_via = "webhook"
+            item.status = "publish_pending"
         except Exception as exc:
             logger.warning(
                 "revenue_loop_real_publish_failed",
@@ -124,7 +128,9 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
                 ) from exc
             item.video_url = _fallback_video_url(item)
             meta["publisher_mode"] = "fallback_simulation"
+            meta["publish_state"] = "confirmed_via_fallback_simulation"
             meta["publisher_error"] = str(exc)[:300]
+            item.status = "posted"
     else:
         if settings.REVENUE_LOOP_PUBLISHING_REQUIRE_REAL:
             raise RuntimeError(
@@ -137,9 +143,12 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
             )
         item.video_url = _fallback_video_url(item)
         meta["publisher_mode"] = "simulation"
+        meta["publish_state"] = "confirmed_via_simulation"
+        item.status = "posted"
 
     item.machine_meta = meta
-    item.status = "posted"
+    if item.status not in {"posted", "publish_pending"}:
+        item.status = "posted"
     session.flush()
 
     revenue_loop_attribution_service.record_posting_cost_if_absent(session, item.id, post.id)
@@ -152,6 +161,57 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
         bitly=item.bitly_link,
         video_url=item.video_url,
         published_via=published_via,
+    )
+    return item
+
+
+def apply_publish_callback(
+    session: Session,
+    *,
+    post_id: uuid.UUID,
+    state: str,
+    external_post_id: str | None = None,
+    permalink_url: str | None = None,
+    video_url: str | None = None,
+    error: str | None = None,
+) -> ContentItem:
+    post = session.get(RLContentPost, post_id)
+    if post is None:
+        raise ValueError("post not found")
+    item = session.get(ContentItem, post.content_id)
+    if item is None:
+        raise ValueError("content not found")
+
+    normalized = (state or "").strip().lower()
+    if normalized not in {"confirmed", "failed"}:
+        raise ValueError("invalid publish callback state")
+
+    meta = dict(item.machine_meta or {})
+    meta["publish_callback_state"] = normalized
+    meta["publish_callback_at"] = datetime.now(timezone.utc).isoformat()
+    if external_post_id:
+        meta["external_post_id"] = str(external_post_id)[:255]
+    if permalink_url:
+        meta["external_permalink_url"] = str(permalink_url)[:2000]
+    if error:
+        meta["publish_error"] = str(error)[:500]
+
+    if normalized == "confirmed":
+        item.status = "posted"
+        meta["publish_state"] = "confirmed"
+        if video_url:
+            item.video_url = str(video_url)[:2000]
+    else:
+        item.status = "publish_failed"
+        meta["publish_state"] = "failed"
+
+    item.machine_meta = meta
+    session.flush()
+    logger.info(
+        "revenue_loop_publish_callback_applied",
+        content_id=str(item.id),
+        post_id=str(post_id),
+        state=normalized,
     )
     return item
 
