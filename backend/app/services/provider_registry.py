@@ -1,3 +1,5 @@
+from typing import Any
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.settings_service import get_effective_value, get_setting_by_key, upsert_setting
@@ -60,6 +62,41 @@ PROVIDER_REGISTRY = {
             },
         ],
     },
+    "buffer": {
+        "name": "Buffer",
+        "description": "Buffer publishing API (schedule/post to social profiles)",
+        "settings": [
+            {
+                "key": "provider.buffer.access_token",
+                "label": "Access Token",
+                "description": "Buffer API access token",
+                "is_secret": True,
+                "required": True,
+            },
+            {
+                "key": "provider.buffer.api_base_url",
+                "label": "API Base URL",
+                "description": "Buffer API base URL",
+                "is_secret": False,
+                "required": False,
+                "default_value": "https://api.bufferapp.com/1",
+            },
+            {
+                "key": "provider.buffer.instagram_profile_id",
+                "label": "Instagram Profile ID",
+                "description": "Buffer profile id for Instagram",
+                "is_secret": False,
+                "required": False,
+            },
+            {
+                "key": "provider.buffer.tiktok_profile_id",
+                "label": "TikTok Profile ID",
+                "description": "Buffer profile id for TikTok",
+                "is_secret": False,
+                "required": False,
+            },
+        ],
+    },
     "avatar": {
         "name": "Avatar Provider",
         "description": "AI avatar generation for video content",
@@ -78,6 +115,22 @@ PROVIDER_REGISTRY = {
                 "description": "Avatar provider API key",
                 "is_secret": True,
                 "required": True,
+            },
+            {
+                "key": "provider.avatar.enable_fallback",
+                "label": "Enable Fallback",
+                "description": "If true, failed renders will retry using fallback_provider",
+                "is_secret": False,
+                "required": False,
+                "default_value": True,
+            },
+            {
+                "key": "provider.avatar.fallback_provider",
+                "label": "Fallback Provider",
+                "description": "Fallback avatar provider name (e.g. synthesia)",
+                "is_secret": False,
+                "required": False,
+                "default_value": "synthesia",
             },
         ],
     },
@@ -399,6 +452,79 @@ async def get_provider_config(session: AsyncSession, provider_name: str) -> dict
         else:
             config[s["key"].split(".")[-1]] = None
     return config
+
+
+def _coerce_typed_provider_value(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if default is None:
+        return value
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on", "y"}
+        return bool(value)
+    if isinstance(default, int) and not isinstance(default, bool):
+        try:
+            return int(value)
+        except Exception:
+            return default
+    if isinstance(default, float):
+        try:
+            return float(value)
+        except Exception:
+            return default
+    if isinstance(default, list):
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str):
+            return [x.strip() for x in value.split(",") if x.strip()]
+        return default
+    return value
+
+
+async def get_provider_config_typed(session: AsyncSession, provider_name: str) -> dict[str, Any]:
+    """
+    Canonical provider accessor.
+    Returns a flat, typed dictionary keyed by leaf setting name, e.g.:
+    { "api_key": "...", "model": "gpt-4o", "max_tokens": 4096 }.
+    """
+    provider = PROVIDER_REGISTRY.get(provider_name)
+    if not provider:
+        return {}
+    raw = await get_provider_config(session, provider_name)
+    typed: dict[str, Any] = {}
+    for setting in provider["settings"]:
+        key = setting["key"].split(".")[-1]
+        default = setting.get("default_value")
+        typed[key] = _coerce_typed_provider_value(raw.get(key), default)
+    return typed
+
+
+async def validate_provider_requirements(
+    session: AsyncSession,
+    provider_names: list[str],
+) -> list[str]:
+    """
+    Validate that required settings for given providers are present and non-empty.
+    Returns a list of error strings (empty when valid).
+    """
+    errors: list[str] = []
+    for provider_name in provider_names:
+        provider = PROVIDER_REGISTRY.get(provider_name)
+        if not provider:
+            errors.append(f"unknown provider '{provider_name}'")
+            continue
+        typed = await get_provider_config_typed(session, provider_name)
+        for setting in provider["settings"]:
+            if not setting.get("required"):
+                continue
+            leaf = setting["key"].split(".")[-1]
+            val = typed.get(leaf)
+            if val is None or (isinstance(val, str) and val.strip() == ""):
+                errors.append(f"missing required setting '{setting['key']}'")
+    return errors
 
 
 async def initialize_provider_defaults(session: AsyncSession) -> int:
