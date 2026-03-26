@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import httpx
 import structlog
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -224,3 +225,36 @@ def apply_publish_callback(
 
 def fetch_next_drafts(session: Session, limit: int = 10) -> list[ContentItem]:
     return seasoning_scale_service.select_drafts_to_post(session, limit=limit)
+
+
+def fetch_publish_retry_candidates(session: Session, limit: int = 10) -> list[ContentItem]:
+    """
+    Re-queue failed publish attempts back to draft up to max attempts.
+    This keeps revenue throughput moving after transient publisher failures.
+    """
+    if not settings.REVENUE_LOOP_PUBLISH_RETRY_ENABLED:
+        return []
+    max_attempts = max(1, int(settings.REVENUE_LOOP_PUBLISH_RETRY_MAX_ATTEMPTS))
+    rows = (
+        session.execute(
+            select(ContentItem)
+            .where(ContentItem.status == "publish_failed")
+            .order_by(ContentItem.updated_at.asc())
+            .limit(max(1, int(limit)))
+        )
+        .scalars()
+        .all()
+    )
+    out: list[ContentItem] = []
+    for item in rows:
+        meta = dict(item.machine_meta or {})
+        retry_count = int(meta.get("publish_retry_count", 0))
+        if retry_count >= max_attempts:
+            continue
+        meta["publish_retry_count"] = retry_count + 1
+        meta["publish_retry_last_at"] = datetime.now(timezone.utc).isoformat()
+        item.machine_meta = meta
+        item.status = "draft"
+        out.append(item)
+    session.flush()
+    return out
