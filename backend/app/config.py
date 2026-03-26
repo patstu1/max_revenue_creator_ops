@@ -164,6 +164,7 @@ class Settings(BaseSettings):
     CELERY_DLQ_ENABLED: bool = True
     CELERY_DLQ_KEY: str = "celery:dlq"
     CELERY_DLQ_MAXLEN: int = 2000
+    CANONICAL_ATTRIBUTION_READS_ENABLED: bool = False
 
     @field_validator("APP_ENV", mode="before")
     @classmethod

@@ -15,11 +15,21 @@ from app.models.conversion_event import ConversionEvent
 from app.models.revenue_event import RevenueEvent
 from app.models.affiliate_link import AffiliateLink
 from app.models.offer import Offer
-from app.models.canonical_attribution import ExternalEventReceipt
+from app.models.canonical_attribution import CanonicalAttributionEvent, ExternalEventReceipt
 from app.config import settings
 from app.services import webhook_security_service
 
 router = APIRouter(prefix="/api/postback", tags=["Postback"])
+
+
+def _legacy_postback_canonical_payload(*, network: str, affiliate_link: AffiliateLink | None, amount: float, currency: str, source_event_id: str | None) -> dict:
+    return {
+        "network": network,
+        "affiliate_link_id": str(affiliate_link.id) if affiliate_link else None,
+        "amount": float(amount or 0),
+        "currency": currency,
+        "source_event_id": source_event_id,
+    }
 
 
 async def _verify_and_record_receipt(
@@ -134,6 +144,44 @@ async def clickbank_postback(
             recorded_at=datetime.now(timezone.utc),
         )
         session.add(revenue)
+        if settings.LEGACY_DUAL_WRITE:
+            session.add(
+                CanonicalAttributionEvent(
+                    id=uuid.uuid4(),
+                    event_type="legacy_revenue_recorded",
+                    source_system="postback_clickbank",
+                    source_event_id=str(cbreceipt),
+                    idempotency_key=f"postback_clickbank:revenue:{revenue.id}",
+                    offer_id=offer_id,
+                    channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                    payload=_legacy_postback_canonical_payload(
+                        network="clickbank",
+                        affiliate_link=affiliate_link,
+                        amount=float(cbamount or 0),
+                        currency="USD",
+                        source_event_id=cbreceipt,
+                    ),
+                )
+            )
+    if settings.LEGACY_DUAL_WRITE:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="legacy_conversion_recorded",
+                source_system="postback_clickbank",
+                source_event_id=str(cbreceipt),
+                idempotency_key=f"postback_clickbank:conversion:{conversion.id}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network="clickbank",
+                    affiliate_link=affiliate_link,
+                    amount=float(cbamount or 0),
+                    currency="USD",
+                    source_event_id=cbreceipt,
+                ),
+            )
+        )
 
     await session.commit()
 
@@ -204,6 +252,44 @@ async def generic_postback(
             recorded_at=datetime.now(timezone.utc),
         )
         session.add(revenue)
+        if settings.LEGACY_DUAL_WRITE:
+            session.add(
+                CanonicalAttributionEvent(
+                    id=uuid.uuid4(),
+                    event_type="legacy_revenue_recorded",
+                    source_system="postback_generic",
+                    source_event_id=str(ev_id),
+                    idempotency_key=f"postback_generic:revenue:{revenue.id}",
+                    offer_id=offer_id,
+                    channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                    payload=_legacy_postback_canonical_payload(
+                        network="generic",
+                        affiliate_link=affiliate_link,
+                        amount=float(revenue_amount),
+                        currency=currency,
+                        source_event_id=ev_id,
+                    ),
+                )
+            )
+    if settings.LEGACY_DUAL_WRITE:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="legacy_conversion_recorded",
+                source_system="postback_generic",
+                source_event_id=str(ev_id),
+                idempotency_key=f"postback_generic:conversion:{conversion.id}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network="generic",
+                    affiliate_link=affiliate_link,
+                    amount=float(revenue_amount),
+                    currency=currency,
+                    source_event_id=ev_id,
+                ),
+            )
+        )
 
     await session.commit()
 
@@ -284,6 +370,44 @@ async def postback_post_handler(
             recorded_at=datetime.now(timezone.utc),
         )
         session.add(rev)
+        if settings.LEGACY_DUAL_WRITE:
+            session.add(
+                CanonicalAttributionEvent(
+                    id=uuid.uuid4(),
+                    event_type="legacy_revenue_recorded",
+                    source_system=f"postback_{network}",
+                    source_event_id=str(conversion_id or click_id),
+                    idempotency_key=f"postback_{network}:revenue:{rev.id}",
+                    offer_id=offer_id,
+                    channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                    payload=_legacy_postback_canonical_payload(
+                        network=network,
+                        affiliate_link=affiliate_link,
+                        amount=float(amount),
+                        currency=currency,
+                        source_event_id=str(conversion_id or click_id),
+                    ),
+                )
+            )
+    if settings.LEGACY_DUAL_WRITE:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="legacy_conversion_recorded",
+                source_system=f"postback_{network}",
+                source_event_id=str(conversion_id or click_id),
+                idempotency_key=f"postback_{network}:conversion:{conv.id}",
+                offer_id=offer_id,
+                channel_account_id=affiliate_link.account_id if affiliate_link else None,
+                payload=_legacy_postback_canonical_payload(
+                    network=network,
+                    affiliate_link=affiliate_link,
+                    amount=float(amount),
+                    currency=currency,
+                    source_event_id=str(conversion_id or click_id),
+                ),
+            )
+        )
 
     await session.commit()
     return {"status": "recorded", "network": network, "amount": amount}
