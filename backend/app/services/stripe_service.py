@@ -6,9 +6,11 @@ import uuid
 from typing import Any
 
 import structlog
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.models.canonical_attribution import CheckoutSession
 from app.services import decision_service, revenue_loop_attribution_service
 
 logger = structlog.get_logger()
@@ -32,6 +34,11 @@ def create_checkout_session(
     post_id: uuid.UUID,
     amount_cents: int,
     offer_id: uuid.UUID | None = None,
+    account_id: uuid.UUID | None = None,
+    product_name: str | None = None,
+    utm_source: str | None = None,
+    utm_campaign: str | None = None,
+    extra_metadata: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """
     Create a Stripe Checkout Session (mode=payment).
@@ -48,6 +55,18 @@ def create_checkout_session(
     }
     if offer_id is not None:
         metadata["offer_id"] = str(offer_id)
+    if account_id is not None:
+        metadata["account_id"] = str(account_id)
+    if product_name:
+        metadata["product_name"] = product_name[:450]
+    if utm_source:
+        metadata["utm_source"] = utm_source[:450]
+    if utm_campaign:
+        metadata["utm_campaign"] = utm_campaign[:450]
+    if extra_metadata:
+        for k, v in list(extra_metadata.items())[:20]:
+            if v is not None and str(v).strip():
+                metadata[str(k)[:40]] = str(v)[:450]
 
     base_success = settings.STRIPE_SUCCESS_URL.rstrip("/")
     if "{CHECKOUT_SESSION_ID}" in base_success:
@@ -62,7 +81,9 @@ def create_checkout_session(
                 "price_data": {
                     "currency": "usd",
                     "unit_amount": int(amount_cents),
-                    "product_data": {"name": "Creator Ops checkout"},
+                    "product_data": {
+                        "name": (product_name or "Creator Ops checkout")[:120],
+                    },
                 },
                 "quantity": 1,
             }
@@ -149,9 +170,11 @@ def handle_checkout_completed(session: Session, event_dict: dict[str, Any]) -> d
 
     amount_cents = int(amount_total)
     meta = obj.get("metadata") or {}
+    checkout_provider_session_id = str(obj.get("id") or "")
     content_s = meta.get("content_id")
     post_s = meta.get("post_id")
     offer_s = meta.get("offer_id")
+    redirect_event_s = meta.get("redirect_event_id")
 
     if not content_s or not post_s:
         logger.warning(
@@ -164,6 +187,20 @@ def handle_checkout_completed(session: Session, event_dict: dict[str, Any]) -> d
     content_id = uuid.UUID(str(content_s))
     post_id = uuid.UUID(str(post_s))
     offer_id = uuid.UUID(str(offer_s)) if offer_s else None
+    redirect_event_id = uuid.UUID(str(redirect_event_s)) if redirect_event_s else None
+
+    checkout_session = None
+    checkout_session_id = None
+    if checkout_provider_session_id:
+        checkout_session = session.scalar(
+            select(CheckoutSession).where(
+                CheckoutSession.provider == "stripe",
+                CheckoutSession.provider_session_id == checkout_provider_session_id,
+            )
+        )
+    if checkout_session is not None:
+        checkout_session.status = "completed"
+        checkout_session_id = checkout_session.id
 
     conv_key = f"stripe:conv:{stripe_row_id}"
     rev_key = f"stripe:rev:{stripe_row_id}"
@@ -181,6 +218,9 @@ def handle_checkout_completed(session: Session, event_dict: dict[str, Any]) -> d
         offer_id=offer_id,
         extra=extra,
         external_txn_id=stripe_row_id,
+        channel_account_id=uuid.UUID(str(meta["account_id"])) if meta.get("account_id") else None,
+        redirect_event_id=redirect_event_id,
+        checkout_session_id=checkout_session_id,
     )
     if conv_created:
         logger.info(
@@ -206,7 +246,42 @@ def handle_checkout_completed(session: Session, event_dict: dict[str, Any]) -> d
         amount_cents=amount_cents,
         currency=str(obj.get("currency") or "usd").upper(),
         external_txn_id=stripe_row_id,
+        channel_account_id=uuid.UUID(str(meta["account_id"])) if meta.get("account_id") else None,
+        redirect_event_id=redirect_event_id,
+        checkout_session_id=checkout_session_id,
     )
+    if conv_created:
+        revenue_loop_attribution_service.record_canonical_event(
+            session,
+            event_type="conversion_recorded",
+            source_system="stripe_webhook",
+            source_event_id=str(event_dict.get("id") or ""),
+            idempotency_key=f"canonical:conv:{stripe_row_id}",
+            content_id=content_id,
+            post_id=post_id,
+            offer_id=offer_id,
+            channel_account_id=uuid.UUID(str(meta["account_id"])) if meta.get("account_id") else None,
+            redirect_event_id=redirect_event_id,
+            checkout_session_id=checkout_session_id,
+            conversion_id=conv.id,
+            payload=extra,
+        )
+    if rev_created:
+        revenue_loop_attribution_service.record_canonical_event(
+            session,
+            event_type="revenue_recorded",
+            source_system="stripe_webhook",
+            source_event_id=str(event_dict.get("id") or ""),
+            idempotency_key=f"canonical:rev:{stripe_row_id}",
+            content_id=content_id,
+            post_id=post_id,
+            offer_id=offer_id,
+            channel_account_id=uuid.UUID(str(meta["account_id"])) if meta.get("account_id") else None,
+            redirect_event_id=redirect_event_id,
+            checkout_session_id=checkout_session_id,
+            revenue_event_id=rev.id,
+            payload={"amount_cents": amount_cents, "currency": str(obj.get("currency") or "usd").upper()},
+        )
     if rev_created:
         logger.info(
             "stripe_revenue_created",

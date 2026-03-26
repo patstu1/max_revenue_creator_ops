@@ -6,7 +6,16 @@ import structlog
 from celery import shared_task
 
 from app.database import SyncSessionLocal
-from app.services import analytics_service, content_service, decision_service, posting_service
+from app.config import settings
+from app.services import (
+    account_revenue_signals_service,
+    analytics_service,
+    content_service,
+    decision_service,
+    posting_service,
+    revenue_intelligence_service,
+    seasoning_scale_service,
+)
 
 logger = structlog.get_logger()
 
@@ -17,6 +26,19 @@ def generate_and_store_content_task(self, count: int = 3):
     created = []
     try:
         with SyncSessionLocal() as session:
+            if settings.REVENUE_LOOP_SKIP_OPENAI_ON_GLOBAL_LOSS:
+                gp = revenue_intelligence_service.global_loop_profit_cents(session)
+                if gp < int(settings.REVENUE_LOOP_GLOBAL_LOSS_THRESHOLD_CENTS):
+                    logger.info(
+                        "revenue_loop_generate_skipped_global_loss",
+                        global_profit_cents=gp,
+                    )
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "global_loss_guard",
+                        "global_profit_cents": gp,
+                    }
             for i in range(min(int(count), 10)):
                 platform = platforms[i % len(platforms)]
                 item = content_service.generate_content(session, platform=platform)
@@ -26,6 +48,19 @@ def generate_and_store_content_task(self, count: int = 3):
         return {"ok": True, "created": created, "count": len(created)}
     except Exception as exc:
         logger.exception("revenue_loop_task_generate_failed", error=str(exc))
+        raise self.retry(exc=exc, countdown=120)
+
+
+@shared_task(name="revenue_loop.seed_seasoning_drafts", bind=True, max_retries=2)
+def seed_seasoning_drafts_task(self):
+    try:
+        with SyncSessionLocal() as session:
+            result = seasoning_scale_service.seed_seasoning_drafts_for_warming_accounts(session)
+            session.commit()
+        logger.info("revenue_loop_task_seasoning_seed_done", **result)
+        return {"ok": True, **result}
+    except Exception as exc:
+        logger.exception("revenue_loop_task_seasoning_seed_failed", error=str(exc))
         raise self.retry(exc=exc, countdown=120)
 
 
@@ -51,9 +86,12 @@ def update_metrics_task(self):
     try:
         with SyncSessionLocal() as session:
             result = analytics_service.update_metrics_for_all_posted(session)
+            viral = seasoning_scale_service.detect_viral_and_enqueue_scale_clones(session)
+            health = seasoning_scale_service.sync_account_health_from_revenue_loop(session)
             session.commit()
-        logger.info("revenue_loop_task_metrics_done", **result)
-        return {"ok": True, **result}
+        merged = {**result, **viral, **health}
+        logger.info("revenue_loop_task_metrics_done", **merged)
+        return {"ok": True, **merged}
     except Exception as exc:
         logger.exception("revenue_loop_task_metrics_failed", error=str(exc))
         raise self.retry(exc=exc, countdown=120)
@@ -77,9 +115,11 @@ def promote_winners_task(self):
     try:
         with SyncSessionLocal() as session:
             result = decision_service.promote_winners(session)
+            nudges = account_revenue_signals_service.apply_revenue_based_stage_nudges(session)
             session.commit()
-        logger.info("revenue_loop_task_promote_done", **result)
-        return {"ok": True, **result}
+        merged = {**result, **nudges}
+        logger.info("revenue_loop_task_promote_done", **merged)
+        return {"ok": True, **merged}
     except Exception as exc:
         logger.exception("revenue_loop_task_promote_failed", error=str(exc))
         raise self.retry(exc=exc, countdown=120)

@@ -9,25 +9,15 @@ from app.services.feature_flags import get_flag
 from app.services.ops_notification_service import send_digest_notifications
 
 logger = structlog.get_logger()
+_TASK_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _run_async(coro):
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                future = pool.submit(asyncio.run, coro)
-                return future.result()
-        return loop.run_until_complete(coro)
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            return loop.run_until_complete(coro)
-        finally:
-            loop.close()
+    global _TASK_LOOP
+    if _TASK_LOOP is None or _TASK_LOOP.is_closed():
+        _TASK_LOOP = asyncio.new_event_loop()
+        asyncio.set_event_loop(_TASK_LOOP)
+    return _TASK_LOOP.run_until_complete(coro)
 
 
 async def _run_digest_pipeline():

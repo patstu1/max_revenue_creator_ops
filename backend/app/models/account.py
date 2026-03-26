@@ -46,3 +46,8 @@ class Account(UUIDMixin, TimestampMixin, Base):
     posts = relationship("Post", back_populates="account")
     affiliate_links = relationship("AffiliateLink", back_populates="account")
     revenue_events = relationship("RevenueEvent", back_populates="account")
+    revenue_loop_content = relationship(
+        "ContentItem",
+        back_populates="account",
+        foreign_keys="ContentItem.account_id",
+    )

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 
 import structlog
 from celery import chain
 from stripe import SignatureVerificationError
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,10 +19,18 @@ from app.config import settings
 from app.database import SyncSessionLocal
 from app.deps import get_db, require_role
 from app.models.audit_log import AuditLog
+from app.models.canonical_attribution import ExternalEventReceipt
 from app.models.revenue_loop import ContentItem
 from app.models.user import User
 from app.services.automation_policy_service import get_master_policy, set_master_policy
-from app.services import revenue_loop_attribution_service, revenue_loop_dev_service, stripe_service
+from app.services import (
+    publisher_capabilities,
+    revenue_loop_attribution_service,
+    revenue_loop_dev_service,
+    revenue_intelligence_service,
+    stripe_service,
+    webhook_security_service,
+)
 from app.tasks.revenue_loop_tasks import (
     evaluate_all_content_task,
     generate_and_store_content_task,
@@ -44,6 +54,11 @@ def _require_automation_dev_routes() -> None:
 
 def _require_automation_webhook_secret(request: Request) -> None:
     secret = (settings.AUTOMATION_ATTRIBUTION_WEBHOOK_SECRET or "").strip()
+    if settings.WEBHOOK_VERIFY_STRICT and not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AUTOMATION_ATTRIBUTION_WEBHOOK_SECRET is required when WEBHOOK_VERIFY_STRICT=true",
+        )
     if not secret:
         return
     got = request.headers.get("x-automation-webhook-secret") or ""
@@ -54,12 +69,66 @@ def _require_automation_webhook_secret(request: Request) -> None:
         )
 
 
+def _verify_and_record_automation_receipt(
+    session,
+    request: Request,
+    *,
+    source_system: str,
+    payload_for_signing: str,
+    source_event_id: str,
+) -> tuple[str, bool]:
+    secret = (settings.AUTOMATION_ATTRIBUTION_WEBHOOK_SECRET or "").strip()
+    ts = request.headers.get("x-automation-webhook-timestamp")
+    sig = request.headers.get("x-automation-webhook-signature")
+    ok, reason = webhook_security_service.verify_hmac_signature(
+        secret=secret,
+        timestamp=ts,
+        signature=sig,
+        payload=payload_for_signing,
+        tolerance_seconds=int(settings.WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS),
+    )
+    if settings.WEBHOOK_VERIFY_STRICT and not ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"webhook verification failed: {reason}",
+        )
+    idem = webhook_security_service.build_event_idempotency_key(
+        source_system=source_system,
+        event_id=source_event_id,
+        payload=payload_for_signing,
+    )
+    existing = session.scalar(
+        select(ExternalEventReceipt).where(ExternalEventReceipt.idempotency_key == idem).limit(1)
+    )
+    if existing is not None:
+        return idem, True
+    session.add(
+        ExternalEventReceipt(
+            id=uuid.uuid4(),
+            source_system=source_system,
+            source_event_id=source_event_id[:255],
+            idempotency_key=idem,
+            signature_valid=bool(ok),
+            payload_hash=webhook_security_service.payload_hash(payload_for_signing),
+            status="accepted" if ok else "accepted_without_signature",
+            payload={"reason": reason},
+        )
+    )
+    session.flush()
+    return idem, False
+
+
 class ConversionWebhookBody(BaseModel):
     idempotency_key: str = Field(..., min_length=8, max_length=500)
     content_id: uuid.UUID
     post_id: uuid.UUID
     offer_id: uuid.UUID | None = None
     extra: dict | None = None
+    channel_account_id: uuid.UUID | None = None
+    landing_page_id: uuid.UUID | None = None
+    funnel_id: uuid.UUID | None = None
+    redirect_event_id: uuid.UUID | None = None
+    checkout_session_id: uuid.UUID | None = None
 
 
 class RevenueWebhookBody(BaseModel):
@@ -69,6 +138,11 @@ class RevenueWebhookBody(BaseModel):
     offer_id: uuid.UUID | None = None
     amount_cents: int = Field(..., ge=0)
     currency: str = "USD"
+    channel_account_id: uuid.UUID | None = None
+    landing_page_id: uuid.UUID | None = None
+    funnel_id: uuid.UUID | None = None
+    redirect_event_id: uuid.UUID | None = None
+    checkout_session_id: uuid.UUID | None = None
 
 
 class CheckoutCreateBody(BaseModel):
@@ -76,6 +150,10 @@ class CheckoutCreateBody(BaseModel):
     post_id: uuid.UUID
     amount_cents: int = Field(..., ge=50, le=999_999_999)
     offer_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    product_name: str | None = Field(None, max_length=200)
+    utm_source: str | None = Field(None, max_length=200)
+    utm_campaign: str | None = Field(None, max_length=200)
 
 
 def _stripe_secret_key_diags(sk: str) -> dict:
@@ -290,16 +368,35 @@ async def track_redirect(
         description="Checkout amount in cents (defaults to STRIPE_CHECKOUT_DEFAULT_AMOUNT_CENTS)",
     ),
     offer_id: uuid.UUID | None = Query(None, description="Optional offer id in Stripe metadata"),
+    account_id: uuid.UUID | None = Query(None),
+    product_name: str | None = Query(None, max_length=200),
+    utm_source: str | None = Query(None, max_length=200),
+    utm_campaign: str | None = Query(None, max_length=200),
 ):
     """Public: record rl_clicks, then redirect to Stripe Checkout (if configured) or frontend."""
     referrer = request.headers.get("referer")
     with SyncSessionLocal() as session:
         try:
+            item = session.get(ContentItem, content_id)
+            channel_account_id = item.account_id if item else account_id
+            redirect_key = f"redirect:{content_id}:{post_id}:{uuid.uuid4()}"
+            redirect_event = revenue_loop_attribution_service.record_redirect_event(
+                session,
+                idempotency_key=redirect_key,
+                content_id=content_id,
+                post_id=post_id,
+                channel_account_id=channel_account_id,
+                offer_id=offer_id,
+                payload={"referrer": referrer, "utm_source": utm_source, "utm_campaign": utm_campaign},
+            )
             revenue_loop_attribution_service.record_click(
                 session,
                 content_id=content_id,
                 post_id=post_id,
                 referrer=referrer,
+                channel_account_id=channel_account_id,
+                offer_id=offer_id,
+                redirect_event_id=redirect_event.id,
             )
             session.commit()
         except ValueError as e:
@@ -313,7 +410,26 @@ async def track_redirect(
                 post_id=post_id,
                 amount_cents=cents,
                 offer_id=offer_id,
+                account_id=channel_account_id,
+                product_name=product_name,
+                utm_source=utm_source,
+                utm_campaign=utm_campaign,
+                extra_metadata={"redirect_event_id": str(redirect_event.id)},
             )
+            with SyncSessionLocal() as session:
+                revenue_loop_attribution_service.record_checkout_session(
+                    session,
+                    provider_session_id=_checkout_session_id,
+                    content_id=content_id,
+                    post_id=post_id,
+                    amount_cents=cents,
+                    currency="USD",
+                    channel_account_id=channel_account_id,
+                    offer_id=offer_id,
+                    redirect_event_id=redirect_event.id,
+                    metadata={"utm_source": utm_source, "utm_campaign": utm_campaign},
+                )
+                session.commit()
             return RedirectResponse(url=checkout_url, status_code=302)
         except Exception as exc:
             logger.warning(
@@ -339,6 +455,10 @@ async def post_checkout_create(
             post_id=body.post_id,
             amount_cents=body.amount_cents,
             offer_id=body.offer_id,
+            account_id=body.account_id,
+            product_name=body.product_name,
+            utm_source=body.utm_source,
+            utm_campaign=body.utm_campaign,
         )
     except RuntimeError as e:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
@@ -434,8 +554,25 @@ async def post_conversion_webhook(
     body: ConversionWebhookBody,
 ):
     _require_automation_webhook_secret(request)
+    if settings.WEBHOOK_VERIFY_STRICT and not (body.redirect_event_id or body.checkout_session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Strict mode requires redirect_event_id or checkout_session_id",
+        )
+    raw_body = await request.body()
+    payload = webhook_security_service.canonical_body_for_signing(raw_body)
+    source_event_id = body.idempotency_key
     with SyncSessionLocal() as session:
         try:
+            _idempotency, duplicate = _verify_and_record_automation_receipt(
+                session,
+                request,
+                source_system="automation_conversion_webhook",
+                payload_for_signing=payload,
+                source_event_id=source_event_id,
+            )
+            if duplicate:
+                return {"ok": True, "duplicate": True}
             conv, created = revenue_loop_attribution_service.ingest_conversion(
                 session,
                 idempotency_key=body.idempotency_key,
@@ -443,6 +580,11 @@ async def post_conversion_webhook(
                 post_id=body.post_id,
                 offer_id=body.offer_id,
                 extra=body.extra,
+                channel_account_id=body.channel_account_id,
+                landing_page_id=body.landing_page_id,
+                funnel_id=body.funnel_id,
+                redirect_event_id=body.redirect_event_id,
+                checkout_session_id=body.checkout_session_id,
             )
             conv_id = conv.id
             session.commit()
@@ -457,8 +599,25 @@ async def post_revenue_webhook(
     body: RevenueWebhookBody,
 ):
     _require_automation_webhook_secret(request)
+    if settings.WEBHOOK_VERIFY_STRICT and not (body.redirect_event_id or body.checkout_session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Strict mode requires redirect_event_id or checkout_session_id",
+        )
+    raw_body = await request.body()
+    payload = webhook_security_service.canonical_body_for_signing(raw_body)
+    source_event_id = body.idempotency_key
     with SyncSessionLocal() as session:
         try:
+            _idempotency, duplicate = _verify_and_record_automation_receipt(
+                session,
+                request,
+                source_system="automation_revenue_webhook",
+                payload_for_signing=payload,
+                source_event_id=source_event_id,
+            )
+            if duplicate:
+                return {"ok": True, "duplicate": True}
             rev, created = revenue_loop_attribution_service.ingest_revenue_event(
                 session,
                 idempotency_key=body.idempotency_key,
@@ -467,12 +626,72 @@ async def post_revenue_webhook(
                 offer_id=body.offer_id,
                 amount_cents=body.amount_cents,
                 currency=body.currency,
+                channel_account_id=body.channel_account_id,
+                landing_page_id=body.landing_page_id,
+                funnel_id=body.funnel_id,
+                redirect_event_id=body.redirect_event_id,
+                checkout_session_id=body.checkout_session_id,
             )
             rev_id = rev.id
             session.commit()
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     return {"ok": True, "revenue_event_id": str(rev_id), "created": created}
+
+
+@router.get("/reconciliation/canonical")
+async def get_canonical_reconciliation(
+    _: User = Depends(require_role("owner", "admin", "operator", "viewer")),
+):
+    """
+    Lightweight reconciliation counts for legacy vs canonical ingestion parity.
+    """
+    from app.models.click_event import ClickEvent
+    from app.models.canonical_attribution import CanonicalAttributionEvent
+    from app.models.conversion_event import ConversionEvent
+    from app.models.revenue_event import RevenueEvent
+
+    with SyncSessionLocal() as session:
+        legacy_clicks = session.scalar(select(func.count(ClickEvent.id))) or 0
+        legacy_conversions = session.scalar(select(func.count(ConversionEvent.id))) or 0
+        legacy_revenue = session.scalar(select(func.count(RevenueEvent.id))) or 0
+        canonical_legacy_clicks = (
+            session.scalar(
+                select(func.count(CanonicalAttributionEvent.id)).where(
+                    CanonicalAttributionEvent.source_system == "legacy_affiliate_redirect"
+                )
+            )
+            or 0
+        )
+        canonical_legacy_conversions = (
+            session.scalar(
+                select(func.count(CanonicalAttributionEvent.id)).where(
+                    CanonicalAttributionEvent.source_system == "legacy_attribution_api",
+                    CanonicalAttributionEvent.event_type == "legacy_conversion_recorded",
+                )
+            )
+            or 0
+        )
+        canonical_legacy_revenue = (
+            session.scalar(
+                select(func.count(CanonicalAttributionEvent.id)).where(
+                    CanonicalAttributionEvent.source_system == "legacy_attribution_api",
+                    CanonicalAttributionEvent.event_type == "legacy_revenue_recorded",
+                )
+            )
+            or 0
+        )
+    return {
+        "legacy_clicks": int(legacy_clicks),
+        "canonical_legacy_click_events": int(canonical_legacy_clicks),
+        "legacy_conversions": int(legacy_conversions),
+        "canonical_legacy_conversion_events": int(canonical_legacy_conversions),
+        "legacy_revenue_events": int(legacy_revenue),
+        "canonical_legacy_revenue_events": int(canonical_legacy_revenue),
+        "delta_clicks": int(legacy_clicks) - int(canonical_legacy_clicks),
+        "delta_conversions": int(legacy_conversions) - int(canonical_legacy_conversions),
+        "delta_revenue_events": int(legacy_revenue) - int(canonical_legacy_revenue),
+    }
 
 
 @router.get("/profit-summary")
@@ -482,6 +701,65 @@ async def get_profit_summary(
     with SyncSessionLocal() as session:
         totals = revenue_loop_attribution_service.profit_summary_totals(session)
     return {"totals": totals}
+
+
+@router.get("/revenue/cockpit")
+async def get_revenue_cockpit(
+    _: User = Depends(require_role("owner", "admin", "operator", "viewer")),
+):
+    with SyncSessionLocal() as session:
+        summary = revenue_intelligence_service.cockpit_summary(session)
+    return summary
+
+
+@router.get("/revenue/unified-rollup")
+async def get_revenue_unified_rollup(
+    _: User = Depends(require_role("owner", "admin", "operator", "viewer")),
+):
+    with SyncSessionLocal() as session:
+        rollup = revenue_intelligence_service.unified_rollup(session)
+    return rollup
+
+
+@router.get("/revenue/ads-export")
+async def get_revenue_ads_export(
+    export_fmt: str = Query("json", description="json or csv", alias="format"),
+    limit: int = Query(200, ge=1, le=500),
+    _: User = Depends(require_role("owner", "admin", "operator", "viewer")),
+):
+    with SyncSessionLocal() as session:
+        rows = revenue_intelligence_service.export_ads_ready_rows(session, limit=limit)
+    if export_fmt.lower() == "csv":
+        buf = io.StringIO()
+        fields = [
+            "content_id",
+            "account_id",
+            "platform",
+            "bitly_link",
+            "video_url",
+            "caption",
+            "profit_cents",
+            "attributed_clicks",
+            "attributed_conversions",
+            "status",
+        ]
+        w = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in fields})
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="ads_ready_export.csv"'},
+        )
+    return {"count": len(rows), "items": rows}
+
+
+@router.get("/publisher/capabilities")
+async def get_publisher_capabilities(
+    _: User = Depends(require_role("owner", "admin", "operator", "viewer")),
+):
+    return publisher_capabilities.describe_distribution_capabilities()
 
 
 @router.get("/revenue-winners")

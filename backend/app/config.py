@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     ALLOW_SIMULATION_PUBLISH: bool = True
     LEGACY_DUAL_WRITE: bool = True
     WEBHOOK_VERIFY_STRICT: bool = False
+    POSTBACK_SHARED_SECRET: str = ""
+    WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: int = 300
 
     @field_validator(
         "ALLOW_SIMULATION_PUBLISH",

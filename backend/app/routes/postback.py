@@ -15,8 +15,61 @@ from app.models.conversion_event import ConversionEvent
 from app.models.revenue_event import RevenueEvent
 from app.models.affiliate_link import AffiliateLink
 from app.models.offer import Offer
+from app.models.canonical_attribution import ExternalEventReceipt
+from app.config import settings
+from app.services import webhook_security_service
 
 router = APIRouter(prefix="/api/postback", tags=["Postback"])
+
+
+async def _verify_and_record_receipt(
+    session: AsyncSession,
+    request: Request,
+    *,
+    source_system: str,
+    payload_for_signing: str,
+    source_event_id: str | None,
+    idempotency_hint: str | None = None,
+) -> tuple[str, bool]:
+    secret = (settings.POSTBACK_SHARED_SECRET or "").strip()
+    ts = request.headers.get("x-webhook-timestamp")
+    sig = request.headers.get("x-webhook-signature")
+    ok, reason = webhook_security_service.verify_hmac_signature(
+        secret=secret,
+        timestamp=ts,
+        signature=sig,
+        payload=payload_for_signing,
+        tolerance_seconds=int(settings.WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS),
+    )
+    if settings.WEBHOOK_VERIFY_STRICT and not ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"webhook verification failed: {reason}",
+        )
+    event_idempotency_key = webhook_security_service.build_event_idempotency_key(
+        source_system=source_system,
+        event_id=idempotency_hint or source_event_id,
+        payload=payload_for_signing,
+    )
+    existing = (
+        await session.execute(
+            select(ExternalEventReceipt).where(ExternalEventReceipt.idempotency_key == event_idempotency_key)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return event_idempotency_key, True
+    receipt = ExternalEventReceipt(
+        id=uuid.uuid4(),
+        source_system=source_system,
+        source_event_id=(source_event_id or event_idempotency_key)[:255],
+        idempotency_key=event_idempotency_key,
+        signature_valid=bool(ok),
+        payload_hash=webhook_security_service.payload_hash(payload_for_signing),
+        status="accepted" if ok else "accepted_without_signature",
+        payload={"reason": reason},
+    )
+    session.add(receipt)
+    return event_idempotency_key, False
 
 
 @router.get("/clickbank")
@@ -29,6 +82,18 @@ async def clickbank_postback(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Handle ClickBank postback (Instant Notification Service)."""
+    canonical_query = webhook_security_service.canonical_query_string(list(request.query_params.multi_items()))
+    _idempotency_key, duplicate = await _verify_and_record_receipt(
+        session,
+        request,
+        source_system="postback_clickbank",
+        payload_for_signing=canonical_query,
+        source_event_id=cbreceipt,
+        idempotency_hint=cbreceipt,
+    )
+    if duplicate:
+        return {"status": "duplicate", "receipt": cbreceipt, "amount_recorded": cbamount}
+
     # cbpop contains hop ID which maps to our affiliate link
     affiliate_link = None
     if cbpop:
@@ -87,6 +152,19 @@ async def generic_postback(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Generic postback handler for networks supporting click ID tracking."""
+    canonical_query = webhook_security_service.canonical_query_string(list(request.query_params.multi_items()))
+    ev_id = conversion_id or click_id
+    _idempotency_key, duplicate = await _verify_and_record_receipt(
+        session,
+        request,
+        source_system="postback_generic",
+        payload_for_signing=canonical_query,
+        source_event_id=ev_id,
+        idempotency_hint=ev_id,
+    )
+    if duplicate:
+        return {"status": "duplicate", "click_id": click_id, "amount": amount or payout or 0, "currency": currency}
+
     # Find affiliate link by tracking code/click ID
     affiliate_link = (
         await session.execute(
@@ -144,8 +222,10 @@ async def postback_post_handler(
     session: AsyncSession = Depends(get_async_session),
 ):
     """POST-based postback handler for networks that use POST."""
+    raw_body = await request.body()
     body = await request.json() if request.headers.get("content-type") == "application/json" else {}
     form = await request.form() if not body else {}
+    canonical_body = webhook_security_service.canonical_body_for_signing(raw_body)
 
     # Merge params
     params = {**dict(form), **body, **request.query_params}
@@ -155,6 +235,16 @@ async def postback_post_handler(
     amount = float(params.get("amount", 0) or params.get("sale_amount", 0) or params.get("payout", 0))
     conversion_id = params.get("conversion_id") or params.get("trans_id") or params.get("order_id")
     currency = params.get("currency", "USD")
+    _idempotency_key, duplicate = await _verify_and_record_receipt(
+        session,
+        request,
+        source_system=f"postback_{network}",
+        payload_for_signing=canonical_body,
+        source_event_id=str(conversion_id or click_id),
+        idempotency_hint=str(conversion_id or click_id),
+    )
+    if duplicate:
+        return {"status": "duplicate", "network": network, "amount": amount}
 
     if not click_id:
         raise HTTPException(status_code=400, detail="Missing click_id/hop/subid")

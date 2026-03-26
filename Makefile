@@ -1,5 +1,5 @@
 .PHONY: setup setup-fresh up down build rebuild migrate seed logs logs-api logs-web logs-worker shell-api shell-web shell-db reset-db restart status test sync-env doctor install-hooks fresh \
-	stripe-setup stripe-listen stripe-status stripe-proof stripe-test
+	stripe-setup stripe-listen stripe-status stripe-proof stripe-test run-engine
 
 # Full local bootstrap (Docker must be running). Fixes .env, migrates, seeds; auto-resets DB volume on password mismatch.
 setup:
@@ -103,3 +103,7 @@ stripe-proof:
 	bash scripts/stripe_proof_orchestrator.sh
 
 stripe-test: stripe-proof
+
+# Execution layer: 5 posts + tracking URLs + Stripe checkout URLs (requires stack + optional STRIPE_SECRET_KEY).
+run-engine:
+	docker compose exec -T api python scripts/run_engine.py

@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import structlog
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -107,6 +108,94 @@ def generate_content(
         platform=platform,
         caption_len=len(caption),
         script_len=len(script),
+    )
+    return item
+
+
+SEASONING_TEMPLATES: list[tuple[str, str, str]] = [
+    (
+        "Building this account the boring way: consistency first.",
+        "No hacks — just showing up daily. Drop a 🔥 if you're doing the same.",
+        "Follow along — next post breaks down the exact stack I'm testing.",
+    ),
+    (
+        "Small promise: one useful takeaway per post.",
+        "Today: the habit that actually moved my energy (not what you'd guess).",
+        "Save + follow — full routine drops this week.",
+    ),
+    (
+        "If you're overwhelmed, start smaller than this.",
+        "I'm documenting what I try so you don't waste a month guessing.",
+        "Comment 'stack' if you want the checklist.",
+    ),
+    (
+        "Proof over hype.",
+        "I'm logging what works on-camera so you can copy the pattern, not the product.",
+        "Link in bio when I'm allowed to — for now, follow for updates.",
+    ),
+    (
+        "Seasoning mode: low-risk posts while the account warms up.",
+        "Real talk — algorithms reward patience more than intensity early on.",
+        "Turn on notifications; next one is the framework.",
+    ),
+]
+
+
+def generate_seasoning_draft(session: Session, account_id: uuid.UUID) -> ContentItem:
+    """
+    Template-based draft for WARMING accounts — no OpenAI, marked seasoning_safe in machine_meta.
+    """
+    from app.models.account import Account
+    from app.models.platform import Platform
+
+    account = session.get(Account, account_id)
+    if account is None:
+        raise ValueError(f"account {account_id} not found")
+
+    pl = session.get(Platform, account.platform_id)
+    platform = (pl.slug if pl else "instagram").lower()
+    if platform not in ("instagram", "tiktok"):
+        platform = "instagram"
+
+    n = (
+        session.scalar(
+            select(func.count(ContentItem.id)).where(ContentItem.account_id == account_id)
+        )
+        or 0
+    )
+    idx = int(n) % len(SEASONING_TEMPLATES)
+    hook, body, cta = SEASONING_TEMPLATES[idx]
+    caption = f"{hook}\n\n{body}\n\n{cta}\n\n#seasoning #creatorops"
+    script = (
+        f"Hook (spoken): {hook} "
+        f"Body: {body} "
+        f"Close: {cta}. "
+        "Tone: calm, authentic, no medical claims."
+    )
+
+    item = ContentItem(
+        id=uuid.uuid4(),
+        account_id=account_id,
+        machine_meta={"seasoning_safe": True, "tier": "seasoning"},
+        platform=platform,
+        video_url=None,
+        caption=caption[:8000],
+        script_text=script[:32000],
+        bitly_link=None,
+        status="draft",
+        views=0,
+        likes=0,
+        comments=0,
+        ready_for_ads=False,
+    )
+    session.add(item)
+    session.flush()
+    revenue_loop_attribution_service.record_generation_cost_if_absent(session, item.id)
+    logger.info(
+        "seasoning_draft_created",
+        content_id=str(item.id),
+        account_id=str(account_id),
+        platform=platform,
     )
     return item
 

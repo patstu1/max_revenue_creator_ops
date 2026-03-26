@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,6 +17,18 @@ class ContentItem(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("accounts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    machine_meta: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
     )
     platform: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     video_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
@@ -51,6 +63,7 @@ class ContentItem(Base):
     rl_content_post = relationship(
         "RLContentPost", foreign_keys=[content_post_id], uselist=False
     )
+    account = relationship("Account", back_populates="revenue_loop_content", foreign_keys=[account_id])
 
 
 class RLContentPost(Base):
@@ -122,6 +135,30 @@ class RLClick(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
     referrer: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    variant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_variants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    publish_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("publish_jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    offer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("offers.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    landing_page_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("landing_pages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    funnel_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("funnels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    redirect_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("canonical_attribution_events.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
 
 class RLConversion(Base):
@@ -145,6 +182,30 @@ class RLConversion(Base):
     )
     extra: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     external_txn_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    variant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_variants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    publish_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("publish_jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    landing_page_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("landing_pages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    funnel_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("funnels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    redirect_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("canonical_attribution_events.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    checkout_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("checkout_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class RLRevenueEvent(Base):
@@ -169,6 +230,30 @@ class RLRevenueEvent(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     external_txn_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    variant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_variants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    publish_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("publish_jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    landing_page_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("landing_pages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    funnel_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("funnels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    redirect_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("canonical_attribution_events.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    checkout_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("checkout_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
 
 class RLCostEvent(Base):

@@ -40,11 +40,10 @@ async def find_winners(
     stmt = (
         select(Post)
         .where(
-            Post.created_at >= cutoff,
+            Post.posted_at >= cutoff,
             Post.status == "published",
-            Post.views >= min_views,
         )
-        .order_by(desc(Post.views))
+        .order_by(desc(Post.posted_at))
         .limit(limit * 3)
     )
     result = await session.execute(stmt)
@@ -52,25 +51,32 @@ async def find_winners(
 
     winners = []
     for post in posts:
+        meta = dict(getattr(post, "extra_data", {}) or {})
+        views = int(meta.get("views", 0) or 0)
+        likes = int(meta.get("likes", 0) or 0)
+        comments = int(meta.get("comments", 0) or 0)
+        shares = int(meta.get("shares", 0) or 0)
+        if views < min_views:
+            continue
         engagement_rate = 0.0
-        if post.views and post.views > 0:
-            total_eng = (getattr(post, "likes", 0) or 0) + (getattr(post, "comments", 0) or 0) + (getattr(post, "shares", 0) or 0)
-            engagement_rate = total_eng / post.views
+        if views > 0:
+            total_eng = likes + comments + shares
+            engagement_rate = total_eng / views
 
         if engagement_rate >= min_engagement_rate:
             winners.append({
                 "post_id": str(post.id),
-                "content_variant_id": str(post.content_variant_id) if post.content_variant_id else None,
+                "content_variant_id": str(getattr(post, "content_variant_id", "")) if getattr(post, "content_variant_id", None) else None,
                 "content_package_id": str(post.content_package_id) if post.content_package_id else None,
                 "platform": getattr(post, "platform_name", None) or str(getattr(post, "platform_id", "")),
                 "account_id": str(post.account_id) if post.account_id else None,
-                "views": post.views,
+                "views": views,
                 "engagement_rate": round(engagement_rate, 4),
-                "likes": getattr(post, "likes", 0) or 0,
-                "comments": getattr(post, "comments", 0) or 0,
-                "shares": getattr(post, "shares", 0) or 0,
+                "likes": likes,
+                "comments": comments,
+                "shares": shares,
                 "revenue": float(getattr(post, "revenue_attributed", 0) or 0),
-                "posted_at": post.created_at.isoformat() if post.created_at else None,
+                "posted_at": post.posted_at.isoformat() if post.posted_at else None,
             })
 
     winners.sort(key=lambda x: x["engagement_rate"], reverse=True)

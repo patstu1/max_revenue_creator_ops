@@ -3,16 +3,39 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.revenue_loop import ContentDecision, ContentItem
-from app.services import revenue_loop_attribution_service
+from app.services import revenue_loop_attribution_service, revenue_webhooks
 
 logger = structlog.get_logger()
+
+
+def _effective_winner_thresholds(session: Session) -> tuple[int, int, int]:
+    min_profit = int(settings.REVENUE_LOOP_WINNER_MIN_PROFIT_CENTS)
+    min_clicks = int(settings.REVENUE_LOOP_WINNER_MIN_CLICKS)
+    min_conversions = int(settings.REVENUE_LOOP_WINNER_MIN_CONVERSIONS)
+    if not settings.REVENUE_LOOP_DYNAMIC_THRESHOLDS_ENABLED:
+        return min_profit, min_clicks, min_conversions
+
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    avg = session.scalar(
+        select(func.coalesce(func.avg(ContentItem.attributed_clicks), 0)).where(
+            ContentItem.status.in_(("posted", "winner", "loser")),
+            ContentItem.updated_at >= since,
+        )
+    )
+    avg_f = float(avg or 0)
+    frac = float(settings.REVENUE_LOOP_DYNAMIC_CLICKS_FRACTION)
+    dyn_clicks = max(min_clicks, int(avg_f * frac))
+    cap = max(min_clicks * 3, min_clicks + 75)
+    dyn_clicks = min(dyn_clicks, cap)
+    return min_profit, dyn_clicks, min_conversions
 
 
 def evaluate_content(session: Session, content_id: uuid.UUID) -> ContentDecision:
@@ -26,9 +49,7 @@ def evaluate_content(session: Session, content_id: uuid.UUID) -> ContentDecision
     session.refresh(item)
 
     profit = int(item.revenue_cents) - int(item.cost_cents)
-    min_profit = settings.REVENUE_LOOP_WINNER_MIN_PROFIT_CENTS
-    min_clicks = settings.REVENUE_LOOP_WINNER_MIN_CLICKS
-    min_conversions = settings.REVENUE_LOOP_WINNER_MIN_CONVERSIONS
+    min_profit, min_clicks, min_conversions = _effective_winner_thresholds(session)
 
     if profit >= min_profit:
         dtype = "winner"
@@ -97,14 +118,30 @@ def promote_winners(session: Session) -> dict[str, int]:
         .all()
     )
     n = 0
+    payload: list[dict] = []
     for item in rows:
+        newly = not item.ready_for_ads
         item.ready_for_ads = True
         item.status = "winner"
         n += 1
+        if newly:
+            payload.append(
+                {
+                    "content_id": str(item.id),
+                    "account_id": str(item.account_id) if item.account_id else None,
+                    "platform": item.platform,
+                    "bitly_link": item.bitly_link,
+                    "video_url": item.video_url,
+                    "profit_cents": int(item.revenue_cents) - int(item.cost_cents),
+                    "attributed_clicks": int(item.attributed_clicks),
+                    "attributed_conversions": int(item.attributed_conversions),
+                }
+            )
         logger.info(
             "revenue_loop_winner_promoted",
             content_id=str(item.id),
             ready_for_ads=True,
         )
     session.flush()
+    revenue_webhooks.emit_ads_ready_batch(payload)
     return {"promoted": n}
