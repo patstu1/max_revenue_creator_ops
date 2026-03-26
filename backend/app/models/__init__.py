@@ -91,6 +91,11 @@ from app.models.revenue_loop import (
     RLCostEvent,
     RLRevenueEvent,
 )
+from app.models.canonical_attribution import (
+    CanonicalAttributionEvent,
+    CheckoutSession,
+    ExternalEventReceipt,
+)
 
 __all__ = [
     "Base",
@@ -203,4 +208,7 @@ __all__ = [
     "RLConversion",
     "RLRevenueEvent",
     "RLCostEvent",
+    "CanonicalAttributionEvent",
+    "ExternalEventReceipt",
+    "CheckoutSession",
 ]

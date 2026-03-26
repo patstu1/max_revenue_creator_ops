@@ -6,14 +6,15 @@ import structlog
 from celery import shared_task
 
 logger = structlog.get_logger()
+_TASK_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _run_async(coro):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+    global _TASK_LOOP
+    if _TASK_LOOP is None or _TASK_LOOP.is_closed():
+        _TASK_LOOP = asyncio.new_event_loop()
+        asyncio.set_event_loop(_TASK_LOOP)
+    return _TASK_LOOP.run_until_complete(coro)
 
 
 @shared_task(name="tasks.poll_avatar_render_jobs", bind=True, max_retries=3, default_retry_delay=30)
@@ -49,8 +50,17 @@ def poll_avatar_render_jobs(self):
                 except Exception as e:
                     logger.error("poll_render_error", job_id=str(job.id), error=str(e))
 
+            # Attach completed avatar outputs back to revenue-loop ContentItems when linked via logs_json.
+            try:
+                from app.services.revenue_loop_avatar_service import sync_completed_avatar_jobs_to_revenue_loop_content
+
+                synced = await sync_completed_avatar_jobs_to_revenue_loop_content(session, limit=50)
+            except Exception as e:
+                logger.error("revenue_loop_avatar_sync_failed", error=str(e))
+                synced = {"ok": False, "error": str(e)}
+
             logger.info("avatar_render_poll_complete", polled=polled, completed=completed)
-            return {"polled": polled, "completed": completed}
+            return {"polled": polled, "completed": completed, "revenue_loop_sync": synced}
 
     try:
         return _run_async(_inner())

@@ -17,7 +17,7 @@ from app.models.niche import Niche
 from app.models.offer import Offer
 from app.models.platform import Platform
 from app.models.user import User
-from app.services.provider_registry import get_provider_config
+from app.services.provider_registry import get_provider_config_typed
 
 
 CLAIM_RISK_PATTERNS = [
@@ -374,7 +374,7 @@ async def generate_content_package(
             await session.execute(select(ExtractedPattern).where(ExtractedPattern.id == pattern_id))
         ).scalar_one_or_none()
 
-    provider = await get_provider_config(session, "openai")
+    provider = await get_provider_config_typed(session, "openai")
     api_key = provider.get("api_key")
     if not api_key:
         raise ValueError("OpenAI API key not configured. Set provider.openai.api_key in settings.")

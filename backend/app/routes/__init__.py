@@ -42,6 +42,7 @@ from app.routes.webhooks import router as webhooks_router
 from app.routes.automation import router as automation_router
 from app.routes.ops_advisor import router as ops_advisor_router
 from app.routes.approval_requests import router as approval_requests_router
+from app.routes.publisher_bridge import router as publisher_bridge_router
 
 api_router = APIRouter()
 api_router.include_router(auth_router)
@@ -86,3 +87,4 @@ api_router.include_router(webhooks_router)
 api_router.include_router(automation_router)
 api_router.include_router(ops_advisor_router)
 api_router.include_router(approval_requests_router)
+api_router.include_router(publisher_bridge_router)

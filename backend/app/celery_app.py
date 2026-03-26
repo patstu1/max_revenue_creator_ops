@@ -35,6 +35,7 @@ celery_app.conf.update(
         "app.tasks.intelligent_ops_tasks",
         "app.tasks.ai_ops_advisor_tasks",
         "app.tasks.revenue_loop_tasks",
+        "app.tasks.revenue_loop_avatar_tasks",
     ),
     beat_schedule={
         "ingest-trends-every-2h": {
@@ -147,10 +148,25 @@ celery_app.conf.update(
             "schedule": crontab(hour=7, minute=30),
         },
         # Autonomous revenue loop (content → post → metrics → decide → ads-ready)
+        # Avatar render pipeline (draft -> avatar video -> attach URL to ContentItem for Buffer)
+        "revenue-loop-enqueue-avatar-renders-every-10m": {
+            "task": "revenue_loop.enqueue_avatar_renders",
+            "schedule": 600.0,
+            "kwargs": {"limit": 10},
+        },
+        "revenue-loop-sync-avatar-outputs-every-10m": {
+            "task": "revenue_loop.sync_avatar_outputs",
+            "schedule": 600.0,
+            "kwargs": {"limit": 50},
+        },
         "revenue-loop-generate-daily": {
             "task": "revenue_loop.generate_and_store_content",
             "schedule": crontab(hour=6, minute=0),
             "kwargs": {"count": 3},
+        },
+        "revenue-loop-seed-seasoning-daily": {
+            "task": "revenue_loop.seed_seasoning_drafts",
+            "schedule": crontab(hour=6, minute=20),
         },
         "revenue-loop-post-every-2h": {
             "task": "revenue_loop.post_scheduled_content",

@@ -7,7 +7,7 @@ import httpx
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.provider_registry import get_provider_config
+from app.services.provider_registry import get_provider_config_typed
 
 logger = structlog.get_logger()
 
@@ -21,7 +21,7 @@ async def generate_speech(
     model: str = "tts-1-hd",
     speed: float = 1.0,
 ) -> str:
-    config = await get_provider_config(session, "openai")
+    config = await get_provider_config_typed(session, "openai")
     api_key = config.get("api_key") or os.getenv("OPENAI_API_KEY", "")
     if not api_key:
         raise ValueError("OpenAI API key not configured for TTS")

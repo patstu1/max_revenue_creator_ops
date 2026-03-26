@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
 from app.models.affiliate_link import AffiliateLink
+from app.models.canonical_attribution import CanonicalAttributionEvent
 from app.models.click_event import ClickEvent
 from app.models.content_package import ContentPackage
 from app.models.conversion_event import ConversionEvent
@@ -15,6 +16,7 @@ from app.models.platform import Platform
 from app.models.post import Post
 from app.models.post_metric import PostMetric
 from app.models.revenue_event import RevenueEvent
+from app.config import settings
 from app.services.settings_service import get_effective_value, get_setting_by_key
 
 
@@ -67,14 +69,44 @@ async def create_conversion_event(session: AsyncSession, payload: dict) -> Conve
         converted_at=payload.get("converted_at") or datetime.now(timezone.utc),
     )
     session.add(conversion)
+    await session.flush()
 
     link.conversion_count = (link.conversion_count or 0) + 1
+    if settings.LEGACY_DUAL_WRITE:
+        idem = f"legacy_conversion:{conversion.id}"
+        existing = (
+            await session.execute(
+                select(CanonicalAttributionEvent).where(
+                    CanonicalAttributionEvent.idempotency_key == idem
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                CanonicalAttributionEvent(
+                    id=uuid.uuid4(),
+                    event_type="legacy_conversion_recorded",
+                    source_system="legacy_attribution_api",
+                    source_event_id=str(conversion.id),
+                    idempotency_key=idem,
+                    offer_id=conversion.offer_id,
+                    channel_account_id=link.account_id,
+                    landing_page_id=link.landing_page_id,
+                    payload={
+                        "affiliate_link_id": str(link.id),
+                        "click_event_id": str(conversion.click_event_id) if conversion.click_event_id else None,
+                        "external_conversion_id": conversion.external_conversion_id,
+                        "payout_amount": str(conversion.payout_amount),
+                    },
+                )
+            )
     await session.commit()
     await session.refresh(conversion)
     return conversion
 
 
 async def create_revenue_event(session: AsyncSession, payload: dict) -> RevenueEvent:
+    conversion = None
     if payload.get("conversion_event_id"):
         conversion = (
             await session.execute(
@@ -99,6 +131,44 @@ async def create_revenue_event(session: AsyncSession, payload: dict) -> RevenueE
         recorded_at=payload.get("recorded_at") or datetime.now(timezone.utc),
     )
     session.add(revenue)
+    await session.flush()
+    if settings.LEGACY_DUAL_WRITE:
+        link = None
+        if revenue.affiliate_link_id:
+            link = (
+                await session.execute(
+                    select(AffiliateLink).where(AffiliateLink.id == revenue.affiliate_link_id)
+                )
+            ).scalar_one_or_none()
+        idem = f"legacy_revenue:{revenue.id}"
+        existing = (
+            await session.execute(
+                select(CanonicalAttributionEvent).where(
+                    CanonicalAttributionEvent.idempotency_key == idem
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                CanonicalAttributionEvent(
+                    id=uuid.uuid4(),
+                    event_type="legacy_revenue_recorded",
+                    source_system="legacy_attribution_api",
+                    source_event_id=str(revenue.id),
+                    idempotency_key=idem,
+                    offer_id=revenue.offer_id,
+                    channel_account_id=(revenue.account_id or (link.account_id if link else None)),
+                    landing_page_id=(link.landing_page_id if link else None),
+                    payload={
+                        "conversion_event_id": str(revenue.conversion_event_id) if revenue.conversion_event_id else None,
+                        "affiliate_link_id": str(revenue.affiliate_link_id) if revenue.affiliate_link_id else None,
+                        "amount": str(revenue.amount),
+                        "currency": revenue.currency,
+                        "source": revenue.source,
+                        "external_conversion_id": conversion.external_conversion_id if conversion else None,
+                    },
+                )
+            )
     await session.commit()
     await session.refresh(revenue)
     return revenue

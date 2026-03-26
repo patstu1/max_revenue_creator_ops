@@ -1,31 +1,76 @@
-"""Simulate platform posting and attach Bitly-tracked links."""
+"""Publish platform content and attach Bitly-tracked links."""
 
 from __future__ import annotations
 
 import uuid
 
+import httpx
 import structlog
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.revenue_loop import ContentItem, RLContentPost
-from app.services import link_service, revenue_loop_attribution_service
+from app.services import link_service, revenue_loop_attribution_service, seasoning_scale_service
 
 logger = structlog.get_logger()
 
 
+def _fallback_video_url(item: ContentItem) -> str:
+    return f"https://cdn.creator-ops.local/sim/{item.platform}/{item.id}.mp4"
+
+
+def _tracked_link(long_url: str) -> str:
+    try:
+        return link_service.create_bitly_link(long_url)
+    except Exception as exc:
+        # Keep autopilot moving even if Bitly is down/misconfigured.
+        logger.warning("revenue_loop_bitly_fallback_to_long_url", error=str(exc))
+        return long_url
+
+
+def _real_publisher_enabled() -> bool:
+    return bool((settings.REVENUE_LOOP_PUBLISHER_WEBHOOK_URL or "").strip())
+
+
+def _simulation_allowed() -> bool:
+    return bool(settings.ALLOW_SIMULATION_PUBLISH) and not settings.is_production
+
+
+def _publish_via_webhook(item: ContentItem, *, post_id: uuid.UUID, tracking_url: str) -> dict:
+    url = (settings.REVENUE_LOOP_PUBLISHER_WEBHOOK_URL or "").strip()
+    if not url:
+        raise RuntimeError("publisher webhook not configured")
+    payload = {
+        "event": "publish_short_form",
+        "source": "creator_ops_revenue_loop",
+        "content_id": str(item.id),
+        "post_id": str(post_id),
+        "platform": item.platform,
+        "caption": item.caption or "",
+        "script_text": item.script_text or "",
+        "tracking_url": tracking_url,
+        "media_url": item.video_url,
+    }
+    headers = {"Content-Type": "application/json"}
+    secret = (settings.REVENUE_LOOP_PUBLISHER_WEBHOOK_SECRET or "").strip()
+    if secret:
+        headers["X-Automation-Publisher-Secret"] = secret
+    with httpx.Client(timeout=max(1.0, float(settings.REVENUE_LOOP_PUBLISHING_TIMEOUT_SEC))) as client:
+        resp = client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json() if (resp.text or "").strip() else {}
+    if isinstance(data, dict) and data.get("published") is False:
+        raise RuntimeError("publisher rejected payload")
+    return data if isinstance(data, dict) else {}
+
+
 def post_content(session: Session, item: ContentItem) -> ContentItem:
     """
-    Simulate successful IG/TikTok publish: create rl_content_posts row (post_id),
-    set a stable synthetic video URL, build API track URL for Bitly, record posting cost.
+    Publish draft content via configured publisher bridge.
+    Simulation is allowed only in non-production environments.
     """
     if item.status != "draft":
         return item
-
-    synthetic = (
-        f"https://cdn.creator-ops.local/sim/{item.platform}/{item.id}.mp4"
-    )
-    item.video_url = synthetic
 
     post = RLContentPost(id=uuid.uuid4(), content_id=item.id)
     session.add(post)
@@ -34,7 +79,66 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
 
     base = settings.PUBLIC_API_BASE_URL.rstrip("/")
     long_url = f"{base}/api/automation/track/redirect/{item.id}/{post.id}"
-    item.bitly_link = link_service.create_bitly_link(long_url)
+    item.bitly_link = _tracked_link(long_url)
+
+    published_via = "simulated"
+    meta = dict(item.machine_meta or {})
+    if settings.is_production and not _real_publisher_enabled():
+        raise RuntimeError("Production publish requires REVENUE_LOOP_PUBLISHER_WEBHOOK_URL")
+
+    if _real_publisher_enabled():
+        try:
+            out = _publish_via_webhook(item, post_id=post.id, tracking_url=item.bitly_link or long_url)
+            ext_url = (
+                out.get("video_url")
+                or out.get("post_url")
+                or out.get("permalink_url")
+                or out.get("url")
+            )
+            ext_post_id = out.get("external_post_id")
+            if ext_url:
+                item.video_url = str(ext_url)[:2000]
+            else:
+                item.video_url = _fallback_video_url(item)
+            if ext_post_id:
+                meta["external_post_id"] = str(ext_post_id)
+            meta["publisher_mode"] = "webhook"
+            meta["publisher_response"] = {
+                "published": bool(out.get("published", True)),
+                "has_external_url": bool(ext_url),
+            }
+            published_via = "webhook"
+        except Exception as exc:
+            logger.warning(
+                "revenue_loop_real_publish_failed",
+                content_id=str(item.id),
+                post_id=str(post.id),
+                error=str(exc),
+            )
+            if settings.REVENUE_LOOP_PUBLISHING_REQUIRE_REAL:
+                raise
+            if not _simulation_allowed():
+                raise RuntimeError(
+                    "Simulation fallback blocked in this environment. "
+                    "Set ALLOW_SIMULATION_PUBLISH=true in non-production only."
+                ) from exc
+            item.video_url = _fallback_video_url(item)
+            meta["publisher_mode"] = "fallback_simulation"
+            meta["publisher_error"] = str(exc)[:300]
+    else:
+        if settings.REVENUE_LOOP_PUBLISHING_REQUIRE_REAL:
+            raise RuntimeError(
+                "REVENUE_LOOP_PUBLISHING_REQUIRE_REAL=true but publisher webhook is not configured"
+            )
+        if not _simulation_allowed():
+            raise RuntimeError(
+                "Simulation publish blocked. Configure publisher webhook or run in non-production "
+                "with ALLOW_SIMULATION_PUBLISH=true."
+            )
+        item.video_url = _fallback_video_url(item)
+        meta["publisher_mode"] = "simulation"
+
+    item.machine_meta = meta
     item.status = "posted"
     session.flush()
 
@@ -47,21 +151,10 @@ def post_content(session: Session, item: ContentItem) -> ContentItem:
         platform=item.platform,
         bitly=item.bitly_link,
         video_url=item.video_url,
+        published_via=published_via,
     )
     return item
 
 
 def fetch_next_drafts(session: Session, limit: int = 10) -> list[ContentItem]:
-    from sqlalchemy import select
-
-    rows = (
-        session.execute(
-            select(ContentItem)
-            .where(ContentItem.status == "draft")
-            .order_by(ContentItem.created_at.asc())
-            .limit(limit)
-        )
-        .scalars()
-        .all()
-    )
-    return list(rows)
+    return seasoning_scale_service.select_drafts_to_post(session, limit=limit)

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.affiliate_link import AffiliateLink
 from app.models.click_event import ClickEvent
+from app.models.canonical_attribution import CanonicalAttributionEvent
 from app.models.landing_page import LandingPage
 from app.models.offer import Offer
 from app.services.attribution import maybe_shorten_link_with_bitly
@@ -271,6 +272,35 @@ async def track_affiliate_click(
         device_type=None,
     )
     session.add(click)
+    await session.flush()
+    idempotency_key = f"legacy_click:{click.id}"
+    existing = (
+        await session.execute(
+            select(CanonicalAttributionEvent).where(
+                CanonicalAttributionEvent.idempotency_key == idempotency_key
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        session.add(
+            CanonicalAttributionEvent(
+                id=uuid.uuid4(),
+                event_type="legacy_affiliate_click",
+                source_system="legacy_affiliate_redirect",
+                source_event_id=str(click.id),
+                idempotency_key=idempotency_key,
+                offer_id=link.offer_id,
+                channel_account_id=link.account_id,
+                landing_page_id=link.landing_page_id,
+                payload={
+                    "affiliate_link_id": str(link.id),
+                    "legacy_post_id": str(link.post_id) if link.post_id else None,
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "referer": referer,
+                },
+            )
+        )
     await session.commit()
     await session.refresh(click)
     return click

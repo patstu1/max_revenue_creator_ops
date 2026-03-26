@@ -20,6 +20,7 @@ def _env_bool(v: Any) -> Any:
 
 
 class Settings(BaseSettings):
+    APP_ENV: str = "dev"
     POSTGRES_HOST: str = "postgres"
     POSTGRES_PORT: int = 5432
     POSTGRES_DB: str = "creator_ops"
@@ -36,8 +37,25 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "Creator Ops"
     DEBUG: bool = False
+    ALLOW_SIMULATION_PUBLISH: bool = True
+    LEGACY_DUAL_WRITE: bool = True
+    WEBHOOK_VERIFY_STRICT: bool = False
+    POSTBACK_SHARED_SECRET: str = ""
+    WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: int = 300
 
-    @field_validator("DEBUG", "AUTOMATION_DEV_ROUTES_ENABLED", mode="before")
+    @field_validator(
+        "ALLOW_SIMULATION_PUBLISH",
+        "LEGACY_DUAL_WRITE",
+        "WEBHOOK_VERIFY_STRICT",
+        "DEBUG",
+        "AUTOMATION_DEV_ROUTES_ENABLED",
+        "REVENUE_LOOP_OWNED_CHANNEL_WEBHOOK_ENABLED",
+        "REVENUE_LOOP_DYNAMIC_THRESHOLDS_ENABLED",
+        "REVENUE_LOOP_STAGE_AUTO_PROMOTE_ENABLED",
+        "REVENUE_LOOP_SKIP_OPENAI_ON_GLOBAL_LOSS",
+        "REVENUE_LOOP_PUBLISHING_REQUIRE_REAL",
+        mode="before",
+    )
     @classmethod
     def _coerce_bool_fields(cls, v: Any) -> Any:
         return _env_bool(v)
@@ -75,6 +93,38 @@ class Settings(BaseSettings):
     REVENUE_LOOP_WINNER_MIN_PROFIT_CENTS: int = 1
     REVENUE_LOOP_WINNER_MIN_CLICKS: int = 5
     REVENUE_LOOP_WINNER_MIN_CONVERSIONS: int = 1
+    # Seasoning (WARMING) buffer + viral scale clones (ACTIVE/SCALING)
+    REVENUE_LOOP_SEASONING_DRAFT_BUFFER: int = 5
+    REVENUE_LOOP_VIRAL_ATTRIBUTED_CLICKS: int = 50
+    REVENUE_LOOP_VIRAL_SCALE_CLONES: int = 2
+    # Outbound automation: hand ads-ready rows to external media buyer / Meta/TikTok tools.
+    REVENUE_LOOP_ADS_READY_WEBHOOK_URL: str = ""
+    # Owned channels (Zapier, Make, internal worker): conversion / intent signals.
+    REVENUE_LOOP_OWNED_CHANNEL_WEBHOOK_URL: str = ""
+    REVENUE_LOOP_OWNED_CHANNEL_WEBHOOK_ENABLED: bool = False
+    REVENUE_LOOP_OWNED_HIGH_CLICK_THRESHOLD: int = 25
+    # Dynamic winner thresholds vs rolling average clicks on posted items.
+    REVENUE_LOOP_DYNAMIC_THRESHOLDS_ENABLED: bool = True
+    REVENUE_LOOP_DYNAMIC_CLICKS_FRACTION: float = 0.35
+    # Auto stage nudges (WARMING→ACTIVE, ACTIVE→SCALING) from loop profit + conversions.
+    REVENUE_LOOP_STAGE_AUTO_PROMOTE_ENABLED: bool = False
+    REVENUE_LOOP_STAGE_PROMOTE_MIN_PROFIT_CENTS: int = 500
+    REVENUE_LOOP_STAGE_PROMOTE_MIN_CONVERSIONS: int = 1
+    REVENUE_LOOP_STAGE_SCALE_PROFIT_MULTIPLIER: int = 3
+    # Pause expensive OpenAI batch when the whole loop is underwater (optional).
+    REVENUE_LOOP_SKIP_OPENAI_ON_GLOBAL_LOSS: bool = False
+    REVENUE_LOOP_GLOBAL_LOSS_THRESHOLD_CENTS: int = -5000
+    # Real publisher bridge (Phase 1): optional webhook for external IG/TikTok publisher worker.
+    REVENUE_LOOP_PUBLISHER_WEBHOOK_URL: str = ""
+    REVENUE_LOOP_PUBLISHER_WEBHOOK_SECRET: str = ""
+    REVENUE_LOOP_PUBLISHING_REQUIRE_REAL: bool = False
+    REVENUE_LOOP_PUBLISHING_TIMEOUT_SEC: float = 20.0
+    # Publisher bridge provider selection: stub|buffer
+    REVENUE_LOOP_PUBLISHER_PROVIDER: str = "stub"
+    BUFFER_API_BASE_URL: str = "https://api.bufferapp.com/1"
+    BUFFER_ACCESS_TOKEN: str = ""
+    BUFFER_INSTAGRAM_PROFILE_ID: str = ""
+    BUFFER_TIKTOK_PROFILE_ID: str = ""
     # If set, POST /api/automation/webhooks/* require matching X-Automation-Webhook-Secret.
     AUTOMATION_ATTRIBUTION_WEBHOOK_SECRET: str = ""
     OPS_ADVISOR_NOTIFY_EMAIL: str = ""
@@ -105,6 +155,14 @@ class Settings(BaseSettings):
     # JSON Schema registry: log mismatches for canonical events (e.g. Stripe envelope).
     EVENT_SCHEMA_VALIDATION_ENABLED: bool = False
 
+    @field_validator("APP_ENV", mode="before")
+    @classmethod
+    def _normalize_app_env(cls, v: Any) -> str:
+        val = str(v or "dev").strip().lower()
+        if val not in {"dev", "staging", "prod"}:
+            return "dev"
+        return val
+
     @property
     def async_database_url(self) -> str:
         return (
@@ -130,6 +188,10 @@ class Settings(BaseSettings):
     @property
     def celery_result_backend(self) -> str:
         return f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}/2"
+
+    @property
+    def is_production(self) -> bool:
+        return self.APP_ENV == "prod"
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

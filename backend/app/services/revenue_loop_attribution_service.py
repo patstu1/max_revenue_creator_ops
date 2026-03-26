@@ -7,7 +7,7 @@ from typing import Any
 
 import structlog
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, attributes
 
 from app.config import settings
 from app.models.revenue_loop import (
@@ -18,8 +18,56 @@ from app.models.revenue_loop import (
     RLCostEvent,
     RLRevenueEvent,
 )
+from app.models.canonical_attribution import CanonicalAttributionEvent, CheckoutSession
 
 logger = structlog.get_logger()
+
+
+def _maybe_owned_high_click_hook(session: Session, content_id: uuid.UUID) -> None:
+    from app.services import revenue_webhooks
+
+    if not settings.REVENUE_LOOP_OWNED_CHANNEL_WEBHOOK_ENABLED:
+        return
+    item = session.get(ContentItem, content_id)
+    if item is None:
+        return
+    thr = max(1, int(settings.REVENUE_LOOP_OWNED_HIGH_CLICK_THRESHOLD))
+    if int(item.attributed_clicks) < thr:
+        return
+    meta = dict(item.machine_meta or {})
+    if meta.get("owned_hook_high_click_sent"):
+        return
+    meta["owned_hook_high_click_sent"] = True
+    item.machine_meta = meta
+    attributes.flag_modified(item, "machine_meta")
+    revenue_webhooks.emit_owned_channel_signal(
+        "revenue_loop_high_clicks",
+        {
+            "content_id": str(item.id),
+            "account_id": str(item.account_id) if item.account_id else None,
+            "clicks": int(item.attributed_clicks),
+            "conversions": int(item.attributed_conversions),
+        },
+    )
+
+
+def _maybe_owned_conversion_hook(session: Session, content_id: uuid.UUID) -> None:
+    from app.services import revenue_webhooks
+
+    if not settings.REVENUE_LOOP_OWNED_CHANNEL_WEBHOOK_ENABLED:
+        return
+    item = session.get(ContentItem, content_id)
+    if item is None:
+        return
+    revenue_webhooks.emit_owned_channel_signal(
+        "revenue_loop_conversion",
+        {
+            "content_id": str(item.id),
+            "account_id": str(item.account_id) if item.account_id else None,
+            "conversions": int(item.attributed_conversions),
+            "revenue_cents": int(item.revenue_cents),
+        },
+    )
 
 
 def refresh_attribution_aggregates(session: Session, content_id: uuid.UUID) -> None:
@@ -112,6 +160,13 @@ def record_click(
     content_id: uuid.UUID,
     post_id: uuid.UUID,
     referrer: str | None = None,
+    variant_id: uuid.UUID | None = None,
+    publish_job_id: uuid.UUID | None = None,
+    channel_account_id: uuid.UUID | None = None,
+    offer_id: uuid.UUID | None = None,
+    landing_page_id: uuid.UUID | None = None,
+    funnel_id: uuid.UUID | None = None,
+    redirect_event_id: uuid.UUID | None = None,
 ) -> RLClick:
     post = session.get(RLContentPost, post_id)
     if post is None or post.content_id != content_id:
@@ -122,10 +177,18 @@ def record_click(
         content_id=content_id,
         post_id=post_id,
         referrer=referrer,
+        variant_id=variant_id,
+        publish_job_id=publish_job_id,
+        channel_account_id=channel_account_id,
+        offer_id=offer_id,
+        landing_page_id=landing_page_id,
+        funnel_id=funnel_id,
+        redirect_event_id=redirect_event_id,
     )
     session.add(row)
     session.flush()
     refresh_attribution_aggregates(session, content_id)
+    _maybe_owned_high_click_hook(session, content_id)
     logger.info("rl_click_recorded", content_id=str(content_id), post_id=str(post_id))
     return row
 
@@ -139,6 +202,13 @@ def ingest_conversion(
     offer_id: uuid.UUID | None,
     extra: dict[str, Any] | None = None,
     external_txn_id: str | None = None,
+    variant_id: uuid.UUID | None = None,
+    publish_job_id: uuid.UUID | None = None,
+    channel_account_id: uuid.UUID | None = None,
+    landing_page_id: uuid.UUID | None = None,
+    funnel_id: uuid.UUID | None = None,
+    redirect_event_id: uuid.UUID | None = None,
+    checkout_session_id: uuid.UUID | None = None,
 ) -> tuple[RLConversion, bool]:
     existing = session.scalar(
         select(RLConversion).where(RLConversion.idempotency_key == idempotency_key).limit(1)
@@ -158,10 +228,18 @@ def ingest_conversion(
         offer_id=offer_id,
         extra=extra,
         external_txn_id=external_txn_id,
+        variant_id=variant_id,
+        publish_job_id=publish_job_id,
+        channel_account_id=channel_account_id,
+        landing_page_id=landing_page_id,
+        funnel_id=funnel_id,
+        redirect_event_id=redirect_event_id,
+        checkout_session_id=checkout_session_id,
     )
     session.add(row)
     session.flush()
     refresh_attribution_aggregates(session, content_id)
+    _maybe_owned_conversion_hook(session, content_id)
     logger.info(
         "rl_conversion_ingested",
         content_id=str(content_id),
@@ -181,6 +259,13 @@ def ingest_revenue_event(
     amount_cents: int,
     currency: str = "USD",
     external_txn_id: str | None = None,
+    variant_id: uuid.UUID | None = None,
+    publish_job_id: uuid.UUID | None = None,
+    channel_account_id: uuid.UUID | None = None,
+    landing_page_id: uuid.UUID | None = None,
+    funnel_id: uuid.UUID | None = None,
+    redirect_event_id: uuid.UUID | None = None,
+    checkout_session_id: uuid.UUID | None = None,
 ) -> tuple[RLRevenueEvent, bool]:
     existing = session.scalar(
         select(RLRevenueEvent).where(RLRevenueEvent.idempotency_key == idempotency_key).limit(1)
@@ -201,6 +286,13 @@ def ingest_revenue_event(
         amount_cents=amount_cents,
         currency=currency,
         external_txn_id=external_txn_id,
+        variant_id=variant_id,
+        publish_job_id=publish_job_id,
+        channel_account_id=channel_account_id,
+        landing_page_id=landing_page_id,
+        funnel_id=funnel_id,
+        redirect_event_id=redirect_event_id,
+        checkout_session_id=checkout_session_id,
     )
     session.add(row)
     session.flush()
@@ -212,6 +304,135 @@ def ingest_revenue_event(
         idempotency_key=idempotency_key[:80],
     )
     return row, True
+
+
+def record_redirect_event(
+    session: Session,
+    *,
+    idempotency_key: str,
+    content_id: uuid.UUID,
+    post_id: uuid.UUID,
+    channel_account_id: uuid.UUID | None = None,
+    offer_id: uuid.UUID | None = None,
+    landing_page_id: uuid.UUID | None = None,
+    funnel_id: uuid.UUID | None = None,
+    payload: dict[str, Any] | None = None,
+) -> CanonicalAttributionEvent:
+    existing = session.scalar(
+        select(CanonicalAttributionEvent)
+        .where(CanonicalAttributionEvent.idempotency_key == idempotency_key)
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
+    event = CanonicalAttributionEvent(
+        id=uuid.uuid4(),
+        event_type="redirect_clicked",
+        source_system="automation_redirect",
+        source_event_id=f"{content_id}:{post_id}",
+        idempotency_key=idempotency_key,
+        content_id=content_id,
+        post_id=post_id,
+        channel_account_id=channel_account_id,
+        offer_id=offer_id,
+        landing_page_id=landing_page_id,
+        funnel_id=funnel_id,
+        payload=payload or {},
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def record_checkout_session(
+    session: Session,
+    *,
+    provider_session_id: str,
+    content_id: uuid.UUID,
+    post_id: uuid.UUID,
+    amount_cents: int,
+    currency: str = "USD",
+    channel_account_id: uuid.UUID | None = None,
+    offer_id: uuid.UUID | None = None,
+    landing_page_id: uuid.UUID | None = None,
+    funnel_id: uuid.UUID | None = None,
+    redirect_event_id: uuid.UUID | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> CheckoutSession:
+    existing = session.scalar(
+        select(CheckoutSession)
+        .where(
+            CheckoutSession.provider == "stripe",
+            CheckoutSession.provider_session_id == provider_session_id,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
+    row = CheckoutSession(
+        id=uuid.uuid4(),
+        provider="stripe",
+        provider_session_id=provider_session_id,
+        status="created",
+        content_id=content_id,
+        post_id=post_id,
+        channel_account_id=channel_account_id,
+        offer_id=offer_id,
+        landing_page_id=landing_page_id,
+        funnel_id=funnel_id,
+        redirect_event_id=redirect_event_id,
+        amount_cents=amount_cents,
+        currency=currency,
+        checkout_metadata=metadata or {},
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def record_canonical_event(
+    session: Session,
+    *,
+    event_type: str,
+    source_system: str,
+    idempotency_key: str,
+    content_id: uuid.UUID | None = None,
+    post_id: uuid.UUID | None = None,
+    offer_id: uuid.UUID | None = None,
+    channel_account_id: uuid.UUID | None = None,
+    redirect_event_id: uuid.UUID | None = None,
+    checkout_session_id: uuid.UUID | None = None,
+    conversion_id: uuid.UUID | None = None,
+    revenue_event_id: uuid.UUID | None = None,
+    payload: dict[str, Any] | None = None,
+    source_event_id: str | None = None,
+) -> CanonicalAttributionEvent:
+    existing = session.scalar(
+        select(CanonicalAttributionEvent)
+        .where(CanonicalAttributionEvent.idempotency_key == idempotency_key)
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
+    row = CanonicalAttributionEvent(
+        id=uuid.uuid4(),
+        event_type=event_type,
+        source_system=source_system,
+        source_event_id=source_event_id,
+        idempotency_key=idempotency_key,
+        content_id=content_id,
+        post_id=post_id,
+        offer_id=offer_id,
+        channel_account_id=channel_account_id,
+        redirect_event_id=redirect_event_id,
+        checkout_session_id=checkout_session_id,
+        conversion_id=conversion_id,
+        revenue_event_id=revenue_event_id,
+        payload=payload or {},
+    )
+    session.add(row)
+    session.flush()
+    return row
 
 
 def profit_summary_totals(session: Session) -> dict[str, int]:
